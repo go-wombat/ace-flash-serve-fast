@@ -1,14 +1,26 @@
 --- a/fusion.cu
 +++ b/fusion.cu
-@@ -13,6 +13,7 @@
+@@ -13,6 +13,8 @@
  #include "norm.cuh"
  #include "rope.cuh"
  #include "snake.cuh"
 +#include "ace-snake.cuh"
++#include "ace-dit-mlp.cuh"
  #include "softcap.cuh"
  #include "ssm-conv.cuh"
  #include "ssm-scan.cuh"
-@@ -2184,6 +2185,19 @@
+@@ -1997,6 +1999,10 @@
+
+     ggml_tensor * node = cgraph->nodes[i];
+
++    if (node->op == GGML_OP_MUL_MAT && cuda_ctx->stream_context().concurrent_events.empty() &&
++            ace_dit_mlp(*cuda_ctx, cgraph, i)) {
++        return 3;
++    }
+     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
+             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
+             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
+@@ -2184,6 +2190,19 @@
          // kernel reads x[idx] and a[c] / inv_b[c] linearly, so every operand is contiguous
          const bool contig_ok = ggml_is_contiguous(x) && ggml_is_contiguous(add) &&
                                 ggml_is_contiguous(a) && ggml_is_contiguous(inv_b);
@@ -25,6 +37,6 @@
 +            ace_launch_snake(*cuda_ctx, x, a, inv_b, add);
 +            return 4;
 +        }
- 
+
          if (types_ok && shape_ok && dim_ok && contig_ok && x_in_add == x) {
              ggml_cuda_op_snake_fused(*cuda_ctx, x, a, inv_b, add);
