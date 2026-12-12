@@ -10,7 +10,7 @@ unsafe extern "C" {
     fn ace_target_open(path: *const c_char, visits: i32, context: i32) -> Ptr;
     fn ace_target_close(target: Ptr);
     fn ace_target_reset(target: Ptr);
-    fn ace_graph_begin(target: Ptr, n: i32, bucket: i32) -> Ptr;
+    fn ace_graph_begin(target: Ptr, n: i32, bucket: i32, table_first: i32, count: i32) -> Ptr;
     fn ace_graph_finish(target: Ptr, logits: Ptr, keep: i32) -> bool;
     fn ace_graph_run(
         target: Ptr,
@@ -21,8 +21,8 @@ unsafe extern "C" {
         count: i32,
     ) -> bool;
     fn ace_weight(target: Ptr, name: *const c_char) -> Ptr;
-    fn ace_head(target: Ptr, table: Ptr, x: Ptr, first: i32, count: i32) -> Ptr;
-    fn ace_embed(target: Ptr, w: Ptr, positional: bool) -> Ptr;
+    fn ace_head(target: Ptr, x: Ptr, first: i32, count: i32) -> Ptr;
+    fn ace_embed(target: Ptr, position_table: Ptr) -> Ptr;
     fn ace_attention(target: Ptr, layer: i32, qg: Ptr, k: Ptr, v: Ptr, qw: Ptr, kw: Ptr) -> Ptr;
     fn ace_recurrent(
         target: Ptr,
@@ -69,13 +69,13 @@ struct Shape {
     n: usize,
     bucket: usize,
     first: i32,
+    table_first: i32,
     count: i32,
     keep: i32,
 }
 
 pub struct Target {
     handle: Handle,
-    table: Ptr,
     output_norm: Ptr,
     projection: Ptr,
     scale: Ptr,
@@ -146,7 +146,6 @@ impl Target {
             .chain(16..24)
             .collect();
         Ok(Self {
-            table: w("token_embd.weight")?,
             output_norm: w("output_norm.weight")?,
             projection: w("loop.projection")?,
             scale: w("loop.scale")?,
@@ -164,13 +163,15 @@ impl Target {
     }
     fn build(&mut self, s: Shape) -> Result<()> {
         let target = self.handle.0.as_ptr();
+        self.shape = None;
         // All graph nodes refer to weights and cache owned by handle; native graph execution
         // is synchronous. Only the graph arena is replaced when the shape changes.
         unsafe {
-            let c = ace_graph_begin(target, s.n as i32, s.bucket as i32);
+            let c = ace_graph_begin(target, s.n as i32, s.bucket as i32, s.table_first, s.count);
+            ensure!(!c.is_null(), "cannot load target vocabulary");
             let linear = |x, w| ggml_mul_mat(c, w, x);
             let norm = |x, w| ggml_mul(c, ggml_rms_norm(c, x, 1e-6), w);
-            let mut x = ace_embed(target, self.table, false);
+            let mut x = ace_embed(target, std::ptr::null_mut());
             let mut write = std::ptr::null_mut();
             let mut length = std::ptr::null_mut();
             for (logical, &physical) in self.order.iter().enumerate() {
@@ -183,7 +184,7 @@ impl Target {
                             1.,
                             1e-6,
                         );
-                        x = ace_embed(target, self.initial, true);
+                        x = ace_embed(target, self.initial);
                     }
                     let retained = ggml_mul(c, x, self.decay);
                     let dot = ggml_sum_rows(c, ggml_mul(c, retained, write));
@@ -230,13 +231,7 @@ impl Target {
                     ),
                 );
             }
-            let logits = ace_head(
-                target,
-                self.table,
-                norm(x, self.output_norm),
-                s.first,
-                s.count,
-            );
+            let logits = ace_head(target, norm(x, self.output_norm), s.first, s.count);
             ensure!(
                 ace_graph_finish(target, logits, s.keep),
                 "cannot allocate target graph"
@@ -255,10 +250,25 @@ impl Target {
             !ids.is_empty() && past + ids.len() <= self.context,
             "LM context exhausted"
         );
+        // A single music token can use the same compact table for both its
+        // input embedding and output projection. Prefill may contain text IDs.
+        let relative;
+        let (table_first, input_ids) = if cfg!(feature = "cuda")
+            && let [id] = ids
+            && first > 0
+            && *id >= first
+            && *id - first < count
+        {
+            relative = [*id - first];
+            (first, relative.as_slice())
+        } else {
+            (0, ids)
+        };
         let s = Shape {
             n: ids.len(),
             bucket: (past + ids.len()).next_multiple_of(256),
             first,
+            table_first,
             count,
             keep,
         };
@@ -271,7 +281,7 @@ impl Target {
             unsafe {
                 ace_graph_run(
                     self.handle.0.as_ptr(),
-                    ids.as_ptr(),
+                    input_ids.as_ptr(),
                     past as i32,
                     self.selected.as_mut_ptr(),
                     self.logits.as_mut_ptr(),

@@ -13,6 +13,10 @@ struct Target {
   GGUFModel file{};
   BackendPair bp{};
   WeightCtx weights{};
+  WeightCtx vocabulary{};
+  WeightCtx::PendingCopy mapped_vocabulary{};
+  T *table{};
+  int table_first{};
   ggml_context *cache{};
   ggml_backend_buffer_t storage{};
   ggml_backend_sched_t sched{};
@@ -24,7 +28,48 @@ struct Target {
   std::vector<int32_t> positions;
   std::vector<int64_t> rows;
   std::vector<ggml_fp16_t> causal;
+  ~Target() {
+    if (sched) {
+      ggml_backend_sched_reset(sched);
+      ggml_free(ctx);
+      ggml_backend_sched_free(sched);
+    }
+    ggml_backend_buffer_free(storage);
+    ggml_free(cache);
+    wctx_free(&weights);
+    wctx_free(&vocabulary);
+    if (bp.backend)
+      backend_release(bp.backend, bp.cpu_backend);
+    if (file.mapping)
+      gf_close(&file);
+  }
 };
+
+// Changing the resident rows leaves the recurrent state and KV cache intact.
+// The caller discards the old compute graph before replacing this buffer.
+static bool load_vocabulary(Target *t, int first, int count) {
+  auto copy = t->mapped_vocabulary;
+  auto *src = copy.tensor;
+  if (!src)
+    return false;
+  const int64_t rows = first ? count : src->ne[1];
+  if (first < 0 || rows <= 0 || rows > src->ne[1] - first)
+    return false;
+  wctx_free(&t->vocabulary);
+  wctx_init(&t->vocabulary, 1);
+  auto *table = ggml_new_tensor_2d(t->vocabulary.ctx, src->type, src->ne[0], rows);
+  ggml_set_name(table, src->name);
+  copy.tensor = table;
+  copy.src = static_cast<const uint8_t *>(copy.src) + first * src->nb[1];
+  copy.nbytes = ggml_nbytes(table);
+  t->vocabulary.pending.push_back(copy);
+  t->table = nullptr;
+  if (!wctx_alloc(&t->vocabulary, t->bp.backend))
+    return false;
+  t->table = table;
+  t->table_first = first;
+  return true;
+}
 
 extern "C" Target *ace_target_open(const char *path, int visits, int context) {
   auto t = std::make_unique<Target>();
@@ -36,20 +81,28 @@ extern "C" Target *ace_target_open(const char *path, int visits, int context) {
       gf_get_u32(file, "qwen35.loop.length") != 8 ||
       gf_get_u32(file, "qwen35.loop.start") != 8 ||
       gf_get_u32(file, "qwen35.loop.depth") != 3) {
-    gf_close(&file);
     return nullptr;
   }
   t->bp = backend_init("Flash LM");
 #ifdef ACE_REQUIRE_CUDA
-  if (!t->bp.has_gpu) {
-    gf_close(&file);
-    backend_release(t->bp.backend, t->bp.cpu_backend);
+  if (!t->bp.has_gpu)
     return nullptr;
-  }
 #endif
   wctx_init(&t->weights, int(gguf_get_n_tensors(file.gguf)));
   for (int64_t i = 0; i < gguf_get_n_tensors(file.gguf); ++i) {
     const char *name = gguf_get_tensor_name(file.gguf, i);
+#ifdef ACE_REQUIRE_CUDA
+    if (std::strcmp(name, "token_embd.weight") == 0) {
+      auto *src = ggml_get_tensor(file.meta, name);
+      if (!src || !ggml_is_matrix(src) || src->ne[0] != 2048)
+        return nullptr;
+      wctx_init(&t->vocabulary, 1);
+      t->table = gf_load_tensor(&t->vocabulary, file, name);
+      t->mapped_vocabulary = t->vocabulary.pending.back();
+      t->mapped_vocabulary.tensor = src;
+      continue;
+    }
+#endif
     if (std::strcmp(name, "loop.initial_state") == 0) {
       auto *table = ggml_get_tensor(file.meta, name);
       if (ggml_is_matrix(table) && context < table->ne[1]) {
@@ -62,13 +115,20 @@ extern "C" Target *ace_target_open(const char *path, int visits, int context) {
     }
     gf_load_tensor(&t->weights, file, name);
   }
-  if (!wctx_alloc(&t->weights, t->bp.backend)) {
-    gf_close(&file);
-    wctx_free(&t->weights);
-    backend_release(t->bp.backend, t->bp.cpu_backend);
+  if (!wctx_alloc(&t->weights, t->bp.backend))
     return nullptr;
-  }
+#ifdef ACE_REQUIRE_CUDA
+  if (!t->table || !wctx_alloc(&t->vocabulary, t->bp.backend))
+    return nullptr;
+  // Future uploads need the mapped bytes and tensor descriptor only.
+  gguf_free(file.gguf);
+  file.gguf = nullptr;
+#else
+  t->table = ggml_get_tensor(t->weights.ctx, "token_embd.weight");
+  if (!t->table)
+    return nullptr;
   gf_close(&file);
+#endif
   t->sched = backend_sched_new(t->bp, 8192);
   t->cache = ggml_init({ggml_tensor_overhead() * 128 + 1024, nullptr, true});
   t->banks.resize(16 + 8 * visits);
@@ -83,13 +143,8 @@ extern "C" Target *ace_target_open(const char *path, int visits, int context) {
     }
   }
   t->storage = ggml_backend_alloc_ctx_tensors(t->cache, t->bp.backend);
-  if (!t->storage) {
-    ggml_backend_sched_free(t->sched);
-    ggml_free(t->cache);
-    wctx_free(&t->weights);
-    backend_release(t->bp.backend, t->bp.cpu_backend);
+  if (!t->storage)
     return nullptr;
-  }
   ggml_backend_buffer_clear(t->storage, 0);
   return t.release();
 }
@@ -97,23 +152,21 @@ extern "C" void ace_target_reset(Target *t) {
   ggml_backend_buffer_clear(t->storage, 0);
 }
 extern "C" void ace_target_close(Target *t) {
-  ggml_backend_sched_reset(t->sched);
-  if (t->ctx)
-    ggml_free(t->ctx);
-  ggml_backend_sched_free(t->sched);
-  ggml_backend_buffer_free(t->storage);
-  ggml_free(t->cache);
-  wctx_free(&t->weights);
-  backend_release(t->bp.backend, t->bp.cpu_backend);
   delete t;
 }
 extern "C" T *ace_weight(Target *t, const char *name) {
   return ggml_get_tensor(t->weights.ctx, name);
 }
-extern "C" ggml_context *ace_graph_begin(Target *t, int n, int bucket) {
+extern "C" ggml_context *ace_graph_begin(Target *t, int n, int bucket,
+                                         int table_first, int count) {
   ggml_backend_sched_reset(t->sched);
   if (t->ctx)
     ggml_free(t->ctx);
+  t->ctx = nullptr;
+  if ((!t->table || t->table_first != table_first ||
+       (table_first && t->table->ne[1] != count)) &&
+      !load_vocabulary(t, table_first, count))
+    return nullptr;
   t->ctx = ggml_init({ggml_tensor_overhead() * 8192 +
                           ggml_graph_overhead_custom(8192, false) + 4096,
                       nullptr, true});
@@ -129,13 +182,15 @@ extern "C" ggml_context *ace_graph_begin(Target *t, int n, int bucket) {
     ggml_set_input(v);
   return c;
 }
-extern "C" T *ace_embed(Target *t, T *w, bool positional) {
-  return ggml_get_rows(t->ctx, w, positional ? t->pos : t->ids);
+extern "C" T *ace_embed(Target *t, T *position_table) {
+  return position_table ? ggml_get_rows(t->ctx, position_table, t->pos)
+                        : ggml_get_rows(t->ctx, t->table, t->ids);
 }
-extern "C" T *ace_head(Target *t, T *table, T *hidden, int first, int count) {
+extern "C" T *ace_head(Target *t, T *hidden, int first, int count) {
   auto *c = t->ctx;
+  auto *table = t->table;
   auto *rows = ggml_view_2d(c, table, 2048, count, table->nb[1],
-                            size_t(first) * table->nb[1]);
+                            size_t(first - t->table_first) * table->nb[1]);
   return ggml_mul_mat(
       c, rows, ggml_view_1d(c, hidden, 2048, (t->n - 1) * hidden->nb[1]));
 }
