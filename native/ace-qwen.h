@@ -19,6 +19,9 @@ inline void prepare(ggml_tensor *, int, int, void *) {
 inline void normalize(ggml_tensor *, int, int, void *) {
     GGML_ABORT("Qwen decode normalization requires CUDA");
 }
+inline void project(ggml_tensor *, int, int, void *) {
+    GGML_ABORT("Qwen grouped projection requires CUDA");
+}
 
 inline ggml_custom_op_t operation(const ggml_tensor *op) {
     ggml_custom_op_params params;
@@ -26,14 +29,18 @@ inline ggml_custom_op_t operation(const ggml_tensor *op) {
     return params.fun;
 }
 
-inline const void *packed_input(const ggml_tensor *x) {
+inline const ggml_tensor *packed_source(const ggml_tensor *x) {
     const auto *src = x->view_src;
     if (!src || src->op != GGML_OP_CUSTOM || operation(src) != normalize ||
         x->view_offs != 0 || x->type != GGML_TYPE_F32 || !ggml_is_vector(x) ||
-        x->ne[0] != hidden || (src->ne[0] != normalized && src->ne[0] != with_residual) ||
-        x->data != src->data)
+        x->ne[0] != hidden || (src->ne[0] != normalized && src->ne[0] != with_residual))
         return nullptr;
-    return static_cast<const float *>(x->data) + hidden;
+    return src;
+}
+
+inline const void *packed_input(const ggml_tensor *x) {
+    const auto *src = packed_source(x);
+    return src && x->data == src->data ? static_cast<const float *>(x->data) + hidden : nullptr;
 }
 } // namespace ace_qwen
 

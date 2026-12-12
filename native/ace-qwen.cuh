@@ -2,6 +2,7 @@
 #include "ace-qwen.h"
 #include "common.cuh"
 #include "unary.cuh"
+#include "vecdotq.cuh"
 
 namespace ace_qwen {
 // Keep the same float4 groups and reduction tree as ggml RMSNorm.
@@ -97,15 +98,67 @@ static __global__ void norm_q8(const float4 *input, const float4 *norm, const fl
     pack_q8(v, i, reinterpret_cast<block_q8_1 *>(out + hidden / 4));
 }
 
+// A single grid consumes the packed norm row for every projection in a
+// mixer. Each CTA owns one output, so the Q4/Q6 branch is warp-uniform.
+// There are eight 256-element blocks per row, 16 lanes per block.
+template<bool attention, bool q6>
+static __global__ void project_token(const block_q8_1 *__restrict__ x,
+                                     const void *a, const void *b, const void *c, float *out) {
+    constexpr int first = attention ? 4096 : 8192;
+    const int row = blockIdx.x;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const bool last = attention && row >= first + 512;
+    const bool main = row < first;
+    const void *weights = main ? a : last ? c : b;
+    const int local_row = main ? row : row - first - (last ? 512 : 0);
+    const int col = threadIdx.x / 16;
+    const int block = local_row * 8 + col;
+    const int pair = 2 * (lane % 16);
+    const block_q8_1 *v = x + 8 * col;
+    float sum;
+    if (q6 && (attention ? last : main))
+        sum = vec_dot_q6_K_q8_1(weights, v, block, pair);
+    else
+        sum = vec_dot_q4_K_q8_1(weights, v, block, pair);
+
+    // Keep the exact ggml MMVQ reduction tree used by multi-token verification.
+    __shared__ float partial[3][32];
+    if (warp != 0) partial[warp - 1][lane] = sum;
+    __syncthreads();
+    if (warp != 0) return;
+#pragma unroll
+    for (int w = 0; w < 3; ++w) sum += partial[w][lane];
+    sum = warp_reduce_sum<32>(sum);
+    if (lane == 0) out[row] = sum;
+}
+
+static void launch_project(ggml_tensor *dst, cudaStream_t stream) {
+    const auto *x = reinterpret_cast<const block_q8_1 *>(
+        static_cast<const float *>(dst->src[0]->data) + hidden);
+    const auto *a = dst->src[1], *b = dst->src[2], *c = dst->src[3];
+    auto *out = static_cast<float *>(dst->data);
+    const bool q6 = (c ? c : a)->type == GGML_TYPE_Q6_K;
+    const int rows = int(dst->ne[0]);
+    if (c) {
+        if (q6) project_token<true, true><<<rows, 128, 0, stream>>>(x, a->data, b->data, c->data, out);
+        else project_token<true, false><<<rows, 128, 0, stream>>>(x, a->data, b->data, c->data, out);
+    } else {
+        if (q6) project_token<false, true><<<rows, 128, 0, stream>>>(x, a->data, b->data, nullptr, out);
+        else project_token<false, false><<<rows, 128, 0, stream>>>(x, a->data, b->data, nullptr, out);
+    }
+}
+
 static bool supports(const ggml_tensor *op) {
     const auto fun = operation(op);
-    return fun == prepare || fun == normalize;
+    return fun == prepare || fun == normalize || fun == project;
 }
 
 static void dispatch(ggml_backend_cuda_context &ctx, ggml_tensor *dst) {
     auto src = [&](int n) { return static_cast<const float *>(dst->src[n]->data); };
     auto vec = [&](int n) { return static_cast<const float4 *>(dst->src[n]->data); };
-    if (operation(dst) == prepare) {
+    if (operation(dst) == project) {
+        launch_project(dst, ctx.stream());
+    } else if (operation(dst) == prepare) {
         prepare_token<<<3 * heads + 1, 32, 0, ctx.stream()>>>(
             src(0), src(1), vec(2), src(3), src(4), src(5),
             static_cast<float *>(dst->data), 1.f / sqrtf(float(width)));

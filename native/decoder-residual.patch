@@ -44,7 +44,7 @@
 +            ggml_is_contiguous(b.alpha) && ggml_is_contiguous(b.inverse_beta) &&
 +            ggml_nelements(b.alpha) == w && ggml_nelements(b.inverse_beta) == w &&
 +            (!bias || (bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) && ggml_nelements(bias) == c)) &&
-+            ace_decoder_fusion_available()) {
++            ace_sm120()) {
 +            ggml_tensor * args[] = {kernel, input, b.alpha, b.inverse_beta, bias};
 +            return ggml_custom_4d(ctx, GGML_TYPE_F32, w + 3 - kernel->ne[0], t + 3 - kernel->ne[1],
 +                                  kernel->ne[3], 1, args, bias ? 5 : 4, ace_snake_conv, 1, nullptr);

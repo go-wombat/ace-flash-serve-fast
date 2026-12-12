@@ -2,6 +2,7 @@
 // graph.
 #include "dit.h"
 #ifdef ACE_REQUIRE_CUDA
+#include "ace-device.h"
 #include "ace-qwen.h"
 #include "ram-weights.h"
 #endif
@@ -21,6 +22,7 @@ struct Target {
   WeightCtx weights{};
 #ifdef ACE_REQUIRE_CUDA
   RamWeights ram;
+  bool group_projections{};
 #endif
   WeightCtx vocabulary{};
   WeightCtx::PendingCopy mapped_vocabulary{};
@@ -101,6 +103,7 @@ extern "C" Target *ace_target_open(const char *path, int visits, int context,
 #ifdef ACE_REQUIRE_CUDA
   if (!t->bp.has_gpu)
     return nullptr;
+  t->group_projections = ace_sm120();
 #endif
   wctx_init(&t->weights, int(gguf_get_n_tensors(file.gguf)));
   for (int64_t i = 0; i < gguf_get_n_tensors(file.gguf); ++i) {
@@ -317,8 +320,39 @@ extern "C" bool ace_graph_run(Target *t, const int32_t *ids, int past,
   ggml_backend_tensor_get(t->logits, out, 0, count * sizeof(float));
   return true;
 }
+#ifdef ACE_REQUIRE_CUDA
+// Fold independent one-token GEMVs before the graph is scheduled. Both
+// mixers reuse a Q8_1 row, with the original GGUF matrices left in place.
+static void project_mixer(Target *t, T *&a, T *&b, T **v = nullptr) {
+  if (!t->group_projections || t->n != 1 || a->op != GGML_OP_MUL_MAT)
+    return;
+  T *x = a->src[1];
+  if (!ace_qwen::packed_source(x))
+    return;
+  auto fits = [x](T *mul, int rows, bool allow_q6) {
+    if (mul->op != GGML_OP_MUL_MAT || mul->src[1] != x) return false;
+    T *w = mul->src[0];
+    return (w->type == GGML_TYPE_Q4_K || (allow_q6 && w->type == GGML_TYPE_Q6_K)) &&
+           ggml_is_matrix(w) && ggml_is_contiguous(w) &&
+           w->ne[0] == ace_qwen::hidden && w->ne[1] == rows;
+  };
+  const int na = v ? 4096 : 8192, nb = v ? 512 : 32;
+  if (!fits(a, na, !v) || !fits(b, nb, false) || (v && !fits(*v, 512, true)))
+    return;
+  T *args[] = {x->view_src, a->src[0], b->src[0], v ? (*v)->src[0] : nullptr};
+  auto *out = ggml_custom_4d(t->ctx, GGML_TYPE_F32, na + nb + (v ? 512 : 0), 1, 1, 1,
+                             args, v ? 4 : 3, ace_qwen::project, 1, nullptr);
+  a = ggml_view_1d(t->ctx, out, na, 0);
+  b = ggml_view_1d(t->ctx, out, nb, na * sizeof(float));
+  if (v) *v = ggml_view_1d(t->ctx, out, 512, (na + nb) * sizeof(float));
+}
+#endif
+
 extern "C" T *ace_attention(Target *t, int layer, T *qg, T *k, T *v, T *qw,
                             T *kw) {
+#ifdef ACE_REQUIRE_CUDA
+  project_mixer(t, qg, k, &v);
+#endif
   auto *c = t->ctx;
   const int n = t->n;
   qg = ggml_reshape_3d(c, qg, 512, 8, n);
@@ -456,6 +490,7 @@ extern "C" T *ace_recurrent(Target *t, int layer, T *qkvz, T *ba, T *kernel,
   auto &b = t->banks[layer];
 #ifdef ACE_REQUIRE_CUDA
   if (n == 1) {
+    project_mixer(t, qkvz, ba);
     if (auto *step = delta_token(t, b, qkvz, ba, kernel, bias, decay, norm))
       return step;
   }
