@@ -1,18 +1,55 @@
-# ACE Flash
+![ace-flash-serve-fast · Rust + CUDA · 3 min of music in 1 min · First audio in under 9 s](docs/banner.png)
 
-A Rust inference engine for [ACE Music V1 Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash), targeting Linux and NVIDIA CUDA. Input is a caption and optional lyrics. Output is 48 kHz stereo float WAV, or an interleaved f32le stream.
+A fast Rust and CUDA inference engine for [ACE Music V1 Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash) on NVIDIA GPUs.
 
-## Run
+Instrumentals, songs with lyrics and live audio streaming. Up to 10 minutes of 48 kHz stereo. One Docker image. No Python or PyTorch at inference time.
 
-On the GPU server, submit the YAML batch shown below to the existing container. It writes the WAV files to the mounted output directory and exits when the batch finishes.
+**Music at 2.9× real time. [29% less VRAM. 86% less RAM.](#gpu-memory)**
+
+## Speed
+
+**Start listening in 8.6 seconds. Get the full three-minute track in 61 seconds.** On a single 70 W RTX PRO 2000.
+
+| Engine | GPU | First audio | Music tokens/s | Real time |
+| --- | --- | ---: | ---: | ---: |
+| [ACE Music V1 Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/main/docs/RESULTS.md#speed) · vLLM INT4, low VRAM | RTX 5060 Laptop | 12.0 s | 49 | 1.77× |
+| ACE Music V1 Flash · C++ INT4 | RTX 2080 Ti | 9.4 s | 77 | 2.13× |
+| **ace-flash-serve-fast** · Q4_K_M | **RTX PRO 2000** | **8.6 s** | **158** | **2.93×** |
+
+First Rust build → ace-flash-serve-fast on the same three-minute jazz track.
+
+| | RTX PRO 2000 |
+| --- | :---: |
+| Audio decoder | **2.9×**<br><sub>47.68 → 16.56 s</sub> |
+| Diffusion transformer | **1.24×**<br><sub>18.14 → 14.65 s</sub> |
+| Full track | **1.54×**<br><sub>94.77 → 61.36 s</sub> |
+
+**Same seed. Same weights. Byte-for-byte identical WAV.** [Generate the track](#quick-start).
+
+## GPU memory
+
+| | First Rust build | ace-flash-serve-fast | Saved |
+| --- | ---: | ---: | ---: |
+| Peak VRAM | 9,402 MiB | **6,644 MiB** | **29%** |
+| Peak system RAM | 5,456 MiB | **774 MiB** | **86%** |
+
+The text encoders leave the GPU as soon as the prompt is ready. During generation, the music vocabulary takes **53 MiB** on the GPU, down from 450 MiB.
+
+## Supported hardware
+
+| Hardware | Support |
+| --- | :---: |
+| NVIDIA RTX PRO 2000 Blackwell | ✅ |
+| Other NVIDIA CUDA GPUs | Set `CUDA_ARCH` at build time |
+
+Use Linux, Docker with [NVIDIA GPU support](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) and a driver compatible with CUDA 13.
+
+## Quick start
+
+Prepare the weights once with Git, curl, a C/C++ toolchain, CMake, `uv`, `shasum` and `flock`. Allow 27 GiB for conversion. The engine uses 7.3 GiB of weights.
 
 ```sh
-docker start -ai ace-flash < jobs.yaml
-```
-
-For a fresh NVIDIA Docker host with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html), build the image and create that container once from the checkout with prepared weights.
-
-```sh
+scripts/prepare-weights.sh
 docker build --build-arg CUDA_ARCH=120 -t ace-flash:local .
 mkdir -p output
 docker create -i --name ace-flash --gpus all --network none --user "$(id -u):$(id -g)" \
@@ -20,37 +57,66 @@ docker create -i --name ace-flash --gpus all --network none --user "$(id -u):$(i
   ace-flash:local --batch /dev/stdin
 ```
 
-The example targets the RTX PRO 2000 Blackwell (SM 120). Use the CUDA compute capability of the target GPU when building for another card. The release builds with Rust 1.100.1. The CLI uses blocking waits for CUDA work so the host thread can sleep while the GPU runs. The runtime starts from the NVIDIA CUDA base image and includes cuBLAS and NCCL from the matching runtime release. It reads local weights and can run with `--network none`. One process owns the LM, both text encoders, the DiT and the spectral decoder.
+Generate the jazz trio in `output/jazz.wav`.
 
-For initial weight preparation on Linux, run `scripts/prepare-weights.sh` with `uv`, Git, curl, a C/C++ toolchain, CMake, `shasum` and `flock` available. Allow about 27 GiB during conversion. The final inference files occupy about 7.3 GiB.
+```sh
+docker start -ai ace-flash <<'YAML'
+- prompt: A short instrumental jazz trio, brushed drums, upright bass and warm piano
+  seconds: 180
+  seed: 42
+  output: jazz.wav
+YAML
+```
 
-Preparation checks source archive hashes, downloads the pinned Hugging Face revision, folds the loop metadata into the LM, quantizes its matrix weights to Q4_K_M and converts the acoustic weights. The Rust binary reads the GGUFs directly. Python runs only during preparation. Weight licensing is in `.runtime/gguf/LICENSE`.
+## API
 
-## Generation
+### Batch
 
-- `--seconds 1..600` sets the duration in the plan and the token ceiling. The model can also emit its end token.
-- `--lyrics-file path.txt --language en` supplies UTF-8 lyrics and the vocal language used by the acoustic text encoder. Mount the lyrics file inside the container.
-- `--depth 1|2|3` selects the number of visits to the eight shared recurrent layers. The default is two.
-- `--steps 15` runs the AB3 solver with 16 velocity evaluations. Changing the number of steps changes the model output.
-- `--pcm-stdout` writes raw stereo float PCM to stdout. Log messages and timings use stderr.
-- `--batch jobs.yaml` keeps the LM, DiT backbone and audio decoder resident across songs. On CUDA, each text encoder is loaded for conditioning and released before rendering. The DiT and spectral decoder release their activation buffers after their respective stages of each window. The Linux CUDA loader uploads large mapped GGUF tensors in blocks of up to 16 MiB and releases the copied pages from the process as it goes. The DiT file stays mapped so later jobs can read new text embeddings. Consecutive jobs reuse the caption and lyric encodings independently when their corresponding token IDs match. Each job specifies `prompt` and `output` and can supply `seconds`, `seed`, `lyrics` and `language`. Output paths must be unique and point to existing directories.
+Save as `jobs.yaml` and run `docker start -ai ace-flash < jobs.yaml`. The engine loads the models once for the whole batch. Use a fresh output filename for each song.
 
 ```yaml
-- prompt: "Instrumental funk with syncopated bass and tight drums"
-  seconds: 12
+- prompt: Instrumental funk with syncopated bass and tight drums
+  seconds: 60
   seed: 8
   output: funk.wav
-- prompt: "Acoustic ballad with fingerpicked guitar"
-  lyrics: "The last train rolls along the coast"
+- prompt: Acoustic ballad with fingerpicked guitar
+  lyrics: The last train rolls along the coast
   language: en
   seconds: 20
   output: ballad.wav
 ```
 
-## Inference
+### Streaming
 
-Rust builds the Qwen3.5 target graph, applies orthogonal injection at each loop boundary and maintains independent recurrent and KV state for each logical layer. Quantized matmuls, gated delta scans and flash attention run through ggml. The loader copies only the reachable position rows of the loop initial-state table. The CUDA scan writes its recurrent state directly into the layer cache. During single-token music decoding, CUDA keeps only the music vocabulary and nearby stop-token rows in the shared embedding and output table. The next text prefill restores the full table from the same GGUF. The switch preserves the KV cache, recurrent state and original quantized rows. On the RTX PRO 2000 Blackwell, this reduced the measured process peak from 7040 to 6644 MiB for the 180-second jazz trio at seed 42, depth 2 and 15 DiT steps. The complete WAV matched byte for byte. The target samples directly using the stage-specific top-k, top-p and repetition rules. DSpark and optional ABC score generation are outside this implementation.
+Pipe the local binary to a player or pass an audio callback to the Rust [Engine](src/lib.rs).
 
-The acoustic path uses ACE's ggml DiT and decoder through an in-process C ABI. In the CUDA DiT backbone, each four-tap GDN convolution applies causal padding, channel weights and SiLU in one kernel. The kernel reuses three previous samples per channel and preserves the original FP32 rounding after each multiply and add. On CUDA, each of the seven decoder upsampling blocks interleaves convolution channels, crops the border and adds the projected shortcut and bias in one kernel. The two FP32 additions retain their original order. On SM120, the convolution backend specializes the decoder's fixed spatial widths and filter shapes. For dense filters, eight warps share a tile of 64 spatial positions across 128 or 256 output channels. The final 7×7 projection shares neighboring input pixels across a warp. The tensor-core operations retain ggml's FP16 inputs and FP32 accumulation order. Rust integrates the probability flow with a midpoint startup and variable-step AB3, retains the overlap between windows, and reconstructs both stereo channels with one complex inverse FFT per spectral frame. The first full window contains 768 music tokens. Each subsequent window adds 512. Between windows the engine retains 256 latent frames and their editable PCM tail. The next window copies its first 240 latent frames exactly. On CUDA, the decoder aligns two 128-frame blocks with this shared region and reuses their pre-crossfade stereo PCM. The cache uses 3.75 MiB of host memory per active song.
+```sh
+CUDA_ARCH=120 cargo build --locked --release --features cuda
+./target/release/ace-flash "Warm electric piano and upright bass" --seconds 60 --pcm-stdout \
+  | ffplay -nodisp -autoexit -f f32le -ar 48000 -ch_layout stereo -
+```
 
-The native sources and model format are pinned to the [ACE implementation](https://github.com/ACE-Music/ACE-Music-V1-Flash/tree/54cc0996633b726a1d01c7cec9e05816ef9b758e) and the [weight revision](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/tree/5d871e92f030e22ff9f2f8b1c61c78ffc7de6549). The recurrent topology is described in [Towards Looped Models Done Right](https://arxiv.org/abs/2610.23036). The release also supplies a drafter based on [DSpark](https://arxiv.org/abs/2607.05147).
+## Options
+
+| CLI flag | Default | What it does |
+| --- | --- | --- |
+| `--seconds` | `30` | Set the maximum song length, 1–600 seconds. |
+| `--seed` | `42` | Set the sampling seed. |
+| `--depth` | `2` | Run the eight shared language model layers 1, 2 or 3 times. |
+| `--steps` | `15` | Set the number of diffusion steps, 1–64. |
+| `--lyrics-file` | | Read UTF-8 lyrics from a file. |
+| `--language` | Automatic | Set the vocal language. |
+| `--output` | `song.wav` | Write a 48 kHz stereo float WAV. |
+| `--pcm-stdout` | Off | Stream interleaved stereo float32 samples to stdout. |
+| `--batch` | | Read a YAML list of songs. |
+| `--runtime` | `.runtime` | Directory containing `gguf/`. Docker uses `/weights`. |
+
+## How it works
+
+- **Music generation.** ACE’s looped Qwen3.5 writes a song plan and 25 music tokens per second of audio. Rust keeps a separate cache for each pass through the shared layers.
+- **Diffusion.** The DiT turns music tokens into overlapping windows of audio. A single CUDA kernel handles causal padding, convolution and SiLU.
+- **Audio decoding.** Fused Snake activations and tiled convolutions run on the GPU. The decoder reuses audio where windows overlap and reconstructs both stereo channels with one inverse FFT per frame.
+
+## License
+
+The [ACE Music V1 Flash license](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/5d871e92f030e22ff9f2f8b1c61c78ffc7de6549/LICENSE) covers the model weights. [Upstream code licenses](dist/licenses) ship in the Docker image.
