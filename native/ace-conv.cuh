@@ -3,6 +3,11 @@
 // Included by the pinned ggml CUDA convolution backend, after conv_params and mma.cuh.
 static constexpr int ace_spatial_group = 64;
 
+// Each block stages one input patch for all its output channels. Dense filters
+// share the patch across up to 256 channels; the spectrum filter has only two.
+template<int OC> static constexpr int ace_channel_tile = OC == 2 ? 16 : (OC >= 256 ? 256 : 128);
+template<int OC> static constexpr int ace_conv_warps = OC == 2 ? 4 : 8;
+
 static __global__ void ace_pad_rows(const float *input, half *output, int iw, int ih, int pw,
                                     int ph, int px, int py) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y, c = blockIdx.z;
@@ -51,12 +56,14 @@ static __global__ void ace_conv_mma(const half *__restrict__ input, const half *
     using namespace ggml_cuda_mma;
     constexpr int ow = IW - KW + 1, reduction = IC * KW * KH;
     constexpr bool spectrum = OC == 2;
-    constexpr int rows = spectrum ? 16 : 64, fragments = spectrum ? 1 : 2;
-    static_assert(reduction % 64 == 0 && (OC % 64 == 0 || spectrum));
+    constexpr int rows = ace_channel_tile<OC>, warps = ace_conv_warps<OC>;
+    constexpr int channel_fragments = spectrum ? 1 : rows / (16 * (warps / 2));
+    constexpr int spatial_fragments = spectrum ? 1 : 2;
+    static_assert(reduction % 64 == 0 && (OC % rows == 0 || spectrum));
     static_assert(!spectrum || (IW == 2054 && KW == 7 && KH == 7));
     __shared__ __align__(16) half2 a[rows][36], b[64][36];
     using operand = tile<16, 8, half2, get_input_data_layout()>;
-    tile<16, 16, float> sums[fragments][fragments];
+    tile<16, 16, float> sums[channel_fragments][spatial_fragments];
 
     const int lane = threadIdx.x, warp = threadIdx.y, tid = warp * 32 + lane;
     const int positions = ow * oh;
@@ -66,16 +73,17 @@ static __global__ void ace_conv_mma(const half *__restrict__ input, const half *
         // their input patches are still in L2. The last group can be partial.
         const int first = blockIdx.y * ace_spatial_group;
         const int span = min(ace_spatial_group, (positions + 63) / 64 - first);
-        if (int(blockIdx.x) >= span * (OC / 64)) return;
-        m0 = int(blockIdx.x) / span * 64;
+        if (int(blockIdx.x) >= span * (OC / rows)) return;
+        m0 = int(blockIdx.x) / span * rows;
         n0 = (first + int(blockIdx.x) % span) * 64;
     }
     const int pos = n0 + 2 * lane;
     const int lo = min(pos, positions - 1), hi = min(pos + 1, positions - 1);
     const int input_lo = lo / ow * IW + lo % ow, input_hi = hi / ow * IW + hi % ow;
-    const int wm = spectrum ? 0 : warp / 2 * 32, wn = spectrum ? warp * 16 : warp % 2 * 32;
+    const int wm = spectrum ? 0 : warp / 2 * (16 * channel_fragments);
+    const int wn = spectrum ? warp * 16 : warp % 2 * 32;
     for (int k0 = 0; k0 < reduction; k0 += 64) {
-        for (int i = tid; i < rows * 8; i += 128) {
+        for (int i = tid; i < rows * 8; i += warps * 32) {
             const int row = i / 8, col = (i % 8) * 8;
             const auto v = m0 + row < OC ? reinterpret_cast<const int4 *>(weights)[((m0 + row) * reduction + k0 + col) / 8]
                                          : make_int4(0, 0, 0, 0);
@@ -84,7 +92,7 @@ static __global__ void ace_conv_mma(const half *__restrict__ input, const half *
         if constexpr (spectrum) {
             ace_load_seven_taps(input, b, k0, ih, n0);
         } else {
-            for (int k = warp; k < 64; k += 4) {
+            for (int k = warp; k < 64; k += warps) {
                 const int ix = k0 + k;
                 const int offset = (ix / (KW * KH) * ih + ix / KW % KH) * IW + ix % KW;
                 b[k][lane] = __halves2half2(pos < positions ? input[offset + input_lo] : __float2half(0),
@@ -94,24 +102,27 @@ static __global__ void ace_conv_mma(const half *__restrict__ input, const half *
         __syncthreads();
 #pragma unroll
         for (int k = 0; k < 64; k += 16) {
-            operand av[fragments], bv[fragments];
+            operand av[channel_fragments], bv[spatial_fragments];
 #pragma unroll
-            for (int i = 0; i < fragments; ++i) {
+            for (int i = 0; i < channel_fragments; ++i) {
                 load_ldmatrix(av[i], &a[wm + 16 * i][k / 2], 36);
+            }
+#pragma unroll
+            for (int i = 0; i < spatial_fragments; ++i) {
                 load_ldmatrix_trans(bv[i], &b[k][(wn + 16 * i) / 2], 36);
             }
 #pragma unroll
-            for (int i = 0; i < fragments; ++i)
+            for (int i = 0; i < channel_fragments; ++i)
 #pragma unroll
-                for (int j = 0; j < fragments; ++j)
+                for (int j = 0; j < spatial_fragments; ++j)
                     mma(sums[i][j], av[i], bv[j]);
         }
         __syncthreads();
     }
 #pragma unroll
-    for (int i = 0; i < fragments; ++i)
+    for (int i = 0; i < channel_fragments; ++i)
 #pragma unroll
-        for (int j = 0; j < fragments; ++j) {
+        for (int j = 0; j < spatial_fragments; ++j) {
             const auto &acc = sums[i][j];
 #pragma unroll
             for (int l = 0; l < acc.ne; ++l) {
@@ -130,9 +141,10 @@ static bool ace_try_conv_shape(const conv_params &p, const half *input, const ha
                                cudaStream_t stream) {
     if (p.IW != IW || p.KW != KW || p.KH != KH || p.IC != IC || p.OC != OC) return false;
     const int tiles = int((p.OW * p.OH + 63) / 64);
-    const dim3 grid = OC == 2 ? dim3(tiles) : dim3((OC / 64) * ace_spatial_group,
+    const dim3 grid = OC == 2 ? dim3(tiles) : dim3((OC / ace_channel_tile<OC>) * ace_spatial_group,
                                                   (tiles + ace_spatial_group - 1) / ace_spatial_group);
-    ace_conv_mma<IW, KW, KH, IC, OC><<<grid, dim3(32, 4), 0, stream>>>(input, weights, output, int(p.IH), int(p.OH));
+    ace_conv_mma<IW, KW, KH, IC, OC><<<grid, dim3(32, ace_conv_warps<OC>), 0, stream>>>(
+        input, weights, output, int(p.IH), int(p.OH));
     return true;
 }
 
