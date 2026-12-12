@@ -40,7 +40,7 @@ unsafe extern "C" {
     fn ggml_sub(c: Ptr, a: Ptr, b: Ptr) -> Ptr;
     fn ggml_mul(c: Ptr, a: Ptr, b: Ptr) -> Ptr;
     fn ggml_div(c: Ptr, a: Ptr, b: Ptr) -> Ptr;
-    fn ggml_rms_norm(c: Ptr, x: Ptr, eps: f32) -> Ptr;
+    fn ace_target_norm(c: Ptr, x: Ptr, w: Ptr) -> Ptr;
     fn ggml_sum_rows(c: Ptr, x: Ptr) -> Ptr;
     fn ggml_scale_bias(c: Ptr, x: Ptr, scale: f32, bias: f32) -> Ptr;
     fn ggml_mul_mat(c: Ptr, w: Ptr, x: Ptr) -> Ptr;
@@ -174,7 +174,7 @@ impl Target {
             let c = ace_graph_begin(target, s.n as i32, s.bucket as i32, s.table_first, s.count);
             ensure!(!c.is_null(), "cannot load target vocabulary");
             let linear = |x, w| ggml_mul_mat(c, w, x);
-            let norm = |x, w| ggml_mul(c, ggml_rms_norm(c, x, 1e-6), w);
+            let norm = |x, w| ace_target_norm(c, x, w);
             let mut x = ace_embed(target, std::ptr::null_mut());
             let mut write = std::ptr::null_mut();
             let mut length = std::ptr::null_mut();
@@ -309,6 +309,40 @@ impl Target {
 mod tests {
     use super::*;
     use tokenizers::Tokenizer;
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires SM120 and the pinned Q4_K_M weights"]
+    fn sm120_decode_matches_unfused_logits() -> Result<()> {
+        let path = Path::new(".runtime/gguf/lm-Q4_K_M.gguf");
+        let mut target = Target::open(path, 2, 2048, false)?;
+        for id in [300, 301] {
+            target.forward(&[id; 128], 248044, 32801, 183)?;
+        }
+        // Cross six graph buckets using fixed inputs. Compare every selected
+        // ID and logit bit, independent of the order returned by GPU top-k.
+        let mut digest = 0xcbf29ce484222325u64;
+        let mut pairs = Vec::with_capacity(183);
+        for i in 0..1536 {
+            target.forward(&[248077 + (i * 31337) % 32768], 248044, 32801, 183)?;
+            pairs.clear();
+            pairs.extend(
+                target
+                    .selected
+                    .iter()
+                    .copied()
+                    .zip(target.logits.iter().copied()),
+            );
+            pairs.sort_unstable_by_key(|&(id, _)| id);
+            for &(id, score) in &pairs {
+                for bits in [id as u32, score.to_bits()] {
+                    digest = (digest ^ u64::from(bits)).wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+        assert_eq!(digest, 0xe525224476496b77);
+        Ok(())
+    }
 
     // Greedy tokens from the official v0.1.0 ARM64 and x86-64 CPU workers, the pinned Q4_K_M
     // GGUF, two loop visits and the same prompt. Exercises prefill plus cached decode.

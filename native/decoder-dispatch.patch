@@ -1,32 +1,34 @@
 --- a/ggml-cuda.cu
 +++ b/ggml-cuda.cu
-@@ -29,6 +29,8 @@
+@@ -29,6 +29,9 @@
  #include "ggml-cuda/fattn.cuh"
  #include "ggml-cuda/fp8.cuh"
  #include "ggml-cuda/fusion.cuh"
 +#include "ace-decoder-residual.cuh"
 +#include "ace-dit-conv.cuh"
++#include "ace-qwen.cuh"
  #include "ggml-cuda/fwht.cuh"
  #include "ggml-cuda/getrows.cuh"
  #include "ggml-cuda/im2col.cuh"
-@@ -2473,6 +2475,11 @@
+@@ -2473,6 +2476,12 @@
  
  static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
      switch (dst->op) {
 +        case GGML_OP_CUSTOM:
-+            if (ace_is_dit_conv(dst)) ace_dispatch_dit_conv(ctx, dst);
++            if (ace_qwen::supports(dst)) ace_qwen::dispatch(ctx, dst);
++            else if (ace_is_dit_conv(dst)) ace_dispatch_dit_conv(ctx, dst);
 +            else if (ace_is_decoder_residual(dst)) ace_dispatch_residual(ctx, dst);
 +            else return false;
 +            break;
          case GGML_OP_ARGMAX:
              ggml_cuda_argmax(ctx, dst);
              break;
-@@ -4053,6 +4060,8 @@
+@@ -4053,6 +4062,8 @@
      }
  
      switch (op->op) {
 +        case GGML_OP_CUSTOM:
-+            return ace_is_decoder_residual(op) || ace_is_dit_conv(op);
++            return ace_qwen::supports(op) || ace_is_decoder_residual(op) || ace_is_dit_conv(op);
          case GGML_OP_UNARY:
              switch (ggml_get_unary_op(op)) {
                  case GGML_UNARY_OP_ABS:

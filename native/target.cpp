@@ -2,6 +2,7 @@
 // graph.
 #include "dit.h"
 #ifdef ACE_REQUIRE_CUDA
+#include "ace-qwen.h"
 #include "ram-weights.h"
 #endif
 #include <array>
@@ -281,11 +282,79 @@ extern "C" T *ace_attention(Target *t, int layer, T *qg, T *k, T *v, T *qw,
   auto *attn = dit_sdpa(c, q, cached(b.k, k), cached(b.v, v), t->mask);
   return ggml_mul(c, ggml_reshape_2d(c, attn, 2048, n), ggml_sigmoid(c, gate));
 }
+static T *delta_scan(Target *t, Bank &b, T *q, T *k, T *v, T *g, T *beta) {
+  auto *c = t->ctx;
+  auto *scan = ggml_gated_delta_net(c, q, k, v, g, beta, b.state, 1);
+  const int count = t->n * 2048;
+  auto *next = ggml_view_1d(c, scan, ggml_nelements(b.state), count * sizeof(float));
+  // Keep the copy adjacent so ggml writes the final state straight to cache.
+  auto *state_row = ggml_view_1d(c, b.state, ggml_nelements(b.state), 0);
+  ggml_build_forward_expand(t->graph, ggml_cpy(c, next, state_row));
+  return ggml_reshape_3d(c, ggml_view_1d(c, scan, count, 0), 128, 16, t->n);
+}
+
+#ifdef ACE_REQUIRE_CUDA
+static T *packed_norm(ggml_context *c, T *x, T *w, T *z = nullptr) {
+  T *args[] = {x, w, z};
+  auto *out = ggml_custom_4d(c, GGML_TYPE_F32, ace_qwen::normalized, 1, 1, 1,
+                             args, z ? 3 : 2, ace_qwen::normalize, 1, nullptr);
+  return ggml_view_1d(c, out, ace_qwen::hidden, 0);
+}
+#endif
+
+extern "C" T *ace_target_norm(ggml_context *c, T *x, T *w) {
+#ifdef ACE_REQUIRE_CUDA
+  if (ggml_is_vector(x) && x->ne[0] == ace_qwen::hidden &&
+      x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+      w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) &&
+      ggml_are_same_shape(x, w))
+    return packed_norm(c, x, w);
+#endif
+  return dit_norm(c, x, w, 1e-6f);
+}
+
+#ifdef ACE_REQUIRE_CUDA
+static T *delta_token(Target *t, Bank &b, T *qkvz, T *ba, T *kernel,
+                      T *bias, T *decay, T *norm) {
+  using namespace ace_qwen;
+  auto *c = t->ctx;
+  auto dense = [](T *x, int rows, int cols = 1) {
+    return x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+           x->ne[0] == rows && x->ne[1] == cols && ggml_is_matrix(x);
+  };
+  if (!dense(qkvz, 4 * hidden) || !dense(ba, 2 * heads) ||
+      !dense(kernel, 4, gate) || !dense(bias, heads) ||
+      !dense(decay, heads) || !dense(norm, width))
+    return nullptr;
+
+  T *inputs[] = {qkvz, ba, kernel, bias, decay, b.conv};
+  auto *packed = ggml_custom_4d(c, GGML_TYPE_F32, elements, 1, 1, 1,
+                                inputs, 6, prepare, 1, nullptr);
+  auto view = [&](int offset, int rows, int cols) {
+    return ggml_view_2d(c, packed, rows, cols, rows * sizeof(float),
+                        offset * sizeof(float));
+  };
+  auto *tail = view(history, 3, gate);
+  ggml_build_forward_expand(t->graph, ggml_cpy(c, tail, b.conv));
+  auto *scan = delta_scan(t, b, view(0, width, heads), view(hidden, width, heads),
+                          view(2 * hidden, width, heads), view(gate, 1, heads),
+                          view(beta, 1, heads));
+  auto *z = ggml_view_1d(c, qkvz, hidden, gate * sizeof(float));
+  return packed_norm(c, scan, norm, z);
+}
+#endif
+
 extern "C" T *ace_recurrent(Target *t, int layer, T *qkvz, T *ba, T *kernel,
                             T *bias, T *decay, T *norm) {
   auto *c = t->ctx;
   const int n = t->n;
   auto &b = t->banks[layer];
+#ifdef ACE_REQUIRE_CUDA
+  if (n == 1) {
+    if (auto *step = delta_token(t, b, qkvz, ba, kernel, bias, decay, norm))
+      return step;
+  }
+#endif
   auto part = [&](T *src, int width, int offset) {
     return ggml_view_2d(c, src, width, n, src->nb[1], offset * 4);
   };
@@ -307,15 +376,8 @@ extern "C" T *ace_recurrent(Target *t, int layer, T *qkvz, T *ba, T *kernel,
   auto *beta = ggml_reshape_3d(c, ggml_sigmoid(c, part(ba, 16, 0)), 1, 16, n);
   auto *g =
       ggml_mul(c, ggml_softplus(c, ggml_add(c, part(ba, 16, 16), bias)), decay);
-  auto *scan =
-      ggml_gated_delta_net(c, unit(head(0)), unit(head(1)), head(2),
-                           ggml_reshape_3d(c, g, 1, 16, n), beta, b.state, 1);
-  auto *next = ggml_view_1d(c, scan, 128 * 128 * 16, size_t(n) * 2048 * 4);
-  // ggml can write the final state straight into a contiguous cache row.
-  auto *state_row = ggml_view_1d(c, b.state, ggml_nelements(b.state), 0);
-  ggml_build_forward_expand(t->graph, ggml_cpy(c, next, state_row));
-  auto *out =
-      ggml_reshape_3d(c, ggml_view_1d(c, scan, n * 2048, 0), 128, 16, n);
+  auto *out = delta_scan(t, b, unit(head(0)), unit(head(1)), head(2),
+                         ggml_reshape_3d(c, g, 1, 16, n), beta);
   return ggml_reshape_2d(
       c, ggml_mul(c, dit_norm(c, out, norm, 1e-6f), ggml_silu(c, z)), 2048, n);
 }
