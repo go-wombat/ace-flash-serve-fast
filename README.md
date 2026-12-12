@@ -112,6 +112,9 @@ CUDA_ARCH=120 cargo build --locked --release --features cuda
 | --- | --- | --- | --- | --- |
 | `memory` | `--memory` | `ACE_MEMORY` | `gpu` | Choose a [memory mode](#gpu-memory). |
 | `ram_layers` | `--ram-layers` | `ACE_RAM_LAYERS` | By mode | Override the number of diffusion layers in RAM (0–24). |
+| `dspark` | `--dspark` | `ACE_DSPARK` | Off | Verify draft music tokens in blocks. Use `auto` or `always`. |
+
+Run `scripts/prepare-weights.sh --dspark` once for the optional 351 MiB drafter. `--dspark` selects `auto`, which unloads the drafter if fewer than 32 proposals match in 64 rounds. Use `--dspark=always` to keep it on for the full song.
 
 ## License
 

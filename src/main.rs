@@ -1,4 +1,4 @@
-use ace_flash::{Engine, Memory, Song};
+use ace_flash::{DSpark, Engine, Memory, Song};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use hound::{SampleFormat, WavSpec, WavWriter};
@@ -46,6 +46,9 @@ struct Args {
     /// AB3 intervals (one extra forward evaluation for the midpoint startup)
     #[arg(long,default_value_t=15,value_parser=clap::value_parser!(u8).range(1..=64))]
     steps: u8,
+    /// Verify speculative music tokens from gguf/dspark.gguf
+    #[arg(long, value_enum, env = "ACE_DSPARK", num_args=0..=1, require_equals=true, default_missing_value="auto")]
+    dspark: Option<DSpark>,
     /// Weight placement across GPU and host RAM
     #[arg(long, value_enum, env = "ACE_MEMORY", default_value = "gpu")]
     memory: Memory,
@@ -73,6 +76,7 @@ struct Job {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Batch {
+    dspark: Option<DSpark>,
     memory: Option<Memory>,
     ram_layers: Option<u8>,
     jobs: Vec<Job>,
@@ -82,6 +86,7 @@ fn read_batch(input: &str) -> Result<Batch> {
     let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(input)?;
     if value.is_sequence() {
         return Ok(Batch {
+            dspark: None,
             memory: None,
             ram_layers: None,
             jobs: serde_yaml_ng::from_value(value)?,
@@ -104,6 +109,7 @@ fn main() -> Result<()> {
             "specify lyrics per song in batch mode"
         );
         let batch = read_batch(&fs::read_to_string(batch)?)?;
+        args.dspark = batch.dspark.or(args.dspark);
         args.memory = batch.memory.unwrap_or(args.memory);
         args.ram_layers = batch.ram_layers.or(args.ram_layers);
         batch.jobs
@@ -162,6 +168,9 @@ fn main() -> Result<()> {
         args.memory,
         args.ram_layers,
     )?;
+    if let Some(mode) = args.dspark {
+        engine.enable_dspark(&args.runtime.join("gguf/dspark.gguf"), mode)?;
+    }
     eprintln!("Loaded models in {:.2}s", started.elapsed().as_secs_f64());
     for job in jobs.drain(..) {
         let song = Song {
@@ -227,9 +236,12 @@ mod tests {
         let list = "- {prompt: jazz, output: jazz.wav}";
         let plain = read_batch(list)?;
         assert_eq!(plain.jobs.len(), 1);
-        assert!(plain.memory.is_none() && plain.ram_layers.is_none());
+        assert!(plain.memory.is_none() && plain.ram_layers.is_none() && plain.dspark.is_none());
 
-        let configured = read_batch(&format!("memory: minimal\nram_layers: 12\njobs:\n{list}"))?;
+        let configured = read_batch(&format!(
+            "memory: minimal\nram_layers: 12\ndspark: auto\njobs:\n{list}"
+        ))?;
+        assert_eq!(configured.dspark, Some(DSpark::Auto));
         assert_eq!(configured.memory, Some(Memory::Minimal));
         assert_eq!(configured.ram_layers, Some(12));
         assert_eq!(configured.jobs[0].prompt, "jazz");

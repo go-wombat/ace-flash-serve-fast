@@ -13,7 +13,7 @@ FROM toolchain AS prepare
 RUN apt-get update && apt-get install -y --no-install-recommends python3-venv && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/setup && /opt/setup/bin/pip install --no-cache-dir uv
 ENV PATH=/opt/setup/bin:${PATH}
-COPY scripts/prepare-weights.sh scripts/
+COPY scripts/prepare-weights.sh scripts/pack-dspark.py scripts/
 ENTRYPOINT ["/src/scripts/prepare-weights.sh"]
 
 FROM toolchain AS build

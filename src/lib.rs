@@ -11,6 +11,16 @@ use audio::{Audio, CONTEXT, DIM, SAMPLES, WINDOW};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// Speculative music decoding with the optional ACE drafter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DSpark {
+    /// Unload the drafter on tracks with low acceptance.
+    Auto,
+    /// Keep proposing throughout the song.
+    Always,
+}
+
 /// Weight placement between render stages. Computation stays on the GPU.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -97,6 +107,11 @@ impl Engine {
             max_seconds,
             usable: true,
         })
+    }
+
+    /// Enable the optional ACE music drafter before the first song.
+    pub fn enable_dspark(&mut self, weights: &Path, mode: DSpark) -> Result<()> {
+        self.lm.enable_dspark(weights, mode)
     }
 
     /// The callback receives committed, interleaved stereo PCM at 48 kHz, in order.

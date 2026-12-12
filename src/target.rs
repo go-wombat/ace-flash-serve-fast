@@ -12,7 +12,20 @@ unsafe extern "C" {
     fn ace_target_park(target: Ptr) -> bool;
     fn ace_target_close(target: Ptr);
     fn ace_target_reset(target: Ptr);
-    fn ace_graph_begin(target: Ptr, n: i32, bucket: i32, table_first: i32, count: i32) -> Ptr;
+    fn ace_enable_dspark(target: Ptr, path: *const c_char, context: i32) -> bool;
+    fn ace_disable_dspark(target: Ptr);
+    fn ace_tap(target: Ptr, slot: i32, hidden: Ptr);
+    fn ace_propose(target: Ptr, past: i32, anchor: i32, n: i32, out: *mut i32) -> bool;
+    fn ace_commit(target: Ptr, used: i32) -> bool;
+    fn ace_loop_projection(target: Ptr, weight: Ptr, x: Ptr) -> Ptr;
+    fn ace_graph_begin(
+        target: Ptr,
+        n: i32,
+        bucket: i32,
+        table_first: i32,
+        count: i32,
+        verify: bool,
+    ) -> Ptr;
     fn ace_graph_finish(target: Ptr, logits: Ptr, keep: i32) -> bool;
     fn ace_graph_run(
         target: Ptr,
@@ -68,6 +81,7 @@ struct Layer {
 }
 #[derive(PartialEq, Eq)]
 struct Shape {
+    verify: bool,
     n: usize,
     bucket: usize,
     first: i32,
@@ -86,6 +100,7 @@ pub struct Target {
     layers: Vec<Layer>,
     order: Vec<usize>,
     shape: Option<Shape>,
+    dspark: bool,
     pub logits: Vec<f32>,
     pub selected: Vec<i32>,
     pub prefix: Vec<i32>,
@@ -159,11 +174,60 @@ impl Target {
             layers,
             order,
             shape: None,
+            dspark: false,
             logits: vec![],
             selected: vec![],
             prefix: vec![],
             context,
         })
+    }
+    pub fn enable_dspark(&mut self, path: &Path) -> Result<()> {
+        ensure!(cfg!(feature = "cuda"), "DSpark requires CUDA");
+        ensure!(
+            !self.dspark && self.prefix.is_empty(),
+            "enable DSpark before generating"
+        );
+        let path = CString::new(path.as_os_str().as_encoded_bytes())?;
+        ensure!(
+            unsafe {
+                ace_enable_dspark(self.handle.0.as_ptr(), path.as_ptr(), self.context as i32)
+            },
+            "cannot load dspark.gguf, run scripts/prepare-weights.sh --dspark"
+        );
+        self.dspark = true;
+        self.shape = None;
+        Ok(())
+    }
+    pub fn has_dspark(&self) -> bool {
+        self.dspark
+    }
+    pub fn disable_dspark(&mut self) {
+        unsafe { ace_disable_dspark(self.handle.0.as_ptr()) };
+        self.shape = None;
+        self.dspark = false;
+    }
+    pub fn propose(&self, anchor: i32, first_music: i32, out: &mut [i32]) -> Result<()> {
+        ensure!(
+            self.dspark && (1..=2).contains(&out.len()),
+            "invalid draft width"
+        );
+        ensure!(
+            unsafe {
+                ace_propose(
+                    self.handle.0.as_ptr(),
+                    self.prefix.len() as i32,
+                    anchor - first_music,
+                    out.len() as i32,
+                    out.as_mut_ptr(),
+                )
+            },
+            "DSpark proposal failed"
+        );
+        for token in out {
+            ensure!((0..32768).contains(token), "invalid draft token");
+            *token += first_music;
+        }
+        Ok(())
     }
     fn build(&mut self, s: Shape) -> Result<()> {
         let target = self.handle.0.as_ptr();
@@ -171,17 +235,31 @@ impl Target {
         // All graph nodes refer to weights and cache owned by handle; native graph execution
         // is synchronous. Only the graph arena is replaced when the shape changes.
         unsafe {
-            let c = ace_graph_begin(target, s.n as i32, s.bucket as i32, s.table_first, s.count);
+            let c = ace_graph_begin(
+                target,
+                s.n as i32,
+                s.bucket as i32,
+                s.table_first,
+                s.count,
+                s.verify,
+            );
             ensure!(!c.is_null(), "cannot load target vocabulary");
             let linear = |x, w| ggml_mul_mat(c, w, x);
             let norm = |x, w| ace_target_norm(c, x, w);
             let mut x = ace_embed(target, std::ptr::null_mut());
             let mut write = std::ptr::null_mut();
             let mut length = std::ptr::null_mut();
+            // The final three taps follow the last visit of the shared block.
+            let n = self.order.len();
+            let taps = [1, 6, n - 9, n - 6, n - 3];
             for (logical, &physical) in self.order.iter().enumerate() {
                 if physical == 8 {
                     if logical == 8 {
-                        write = ggml_mul(c, linear(x, self.projection), self.scale);
+                        write = ggml_mul(
+                            c,
+                            ace_loop_projection(target, self.projection, x),
+                            self.scale,
+                        );
                         length = ggml_scale_bias(
                             c,
                             ggml_sum_rows(c, ggml_mul(c, write, write)),
@@ -234,6 +312,11 @@ impl Target {
                         l.down,
                     ),
                 );
+                if self.dspark
+                    && let Some(slot) = taps.iter().position(|&i| i == logical)
+                {
+                    ace_tap(target, slot as i32, x);
+                }
             }
             let logits = ace_head(target, norm(x, self.output_norm), s.first, s.count);
             ensure!(
@@ -255,26 +338,49 @@ impl Target {
         self.prefix.clear();
     }
     pub fn forward(&mut self, ids: &[i32], first: i32, count: i32, keep: i32) -> Result<()> {
+        self.run(ids, first, count, keep, false)?;
+        self.prefix.extend_from_slice(ids);
+        Ok(())
+    }
+    pub fn verify(&mut self, ids: &[i32], first: i32, count: i32, keep: i32) -> Result<()> {
+        ensure!(
+            self.dspark
+                && (2..=3).contains(&ids.len())
+                && self.prefix.len() % 256 + ids.len() <= 256,
+            "invalid verification block"
+        );
+        self.run(ids, first, count, keep, true)
+    }
+    pub fn commit(&mut self, ids: &[i32]) -> Result<()> {
+        ensure!(
+            unsafe { ace_commit(self.handle.0.as_ptr(), ids.len() as i32) },
+            "DSpark commit failed"
+        );
+        self.prefix.extend_from_slice(ids);
+        Ok(())
+    }
+    fn run(&mut self, ids: &[i32], first: i32, count: i32, keep: i32, verify: bool) -> Result<()> {
         let past = self.prefix.len();
         ensure!(
             !ids.is_empty() && past + ids.len() <= self.context,
             "LM context exhausted"
         );
-        // A single music token can use the same compact table for both its
-        // input embedding and output projection. Prefill may contain text IDs.
-        let relative;
+        // A music block uses one compact table for embedding and output.
+        let mut relative = [0; 3];
         let (table_first, input_ids) = if cfg!(feature = "cuda")
-            && let [id] = ids
+            && (ids.len() == 1 || verify)
             && first > 0
-            && *id >= first
-            && *id - first < count
+            && ids.iter().all(|&id| id >= first && id - first < count)
         {
-            relative = [*id - first];
-            (first, relative.as_slice())
+            for (dst, &id) in relative.iter_mut().zip(ids) {
+                *dst = id - first;
+            }
+            (first, &relative[..ids.len()])
         } else {
             (0, ids)
         };
         let s = Shape {
+            verify,
             n: ids.len(),
             bucket: (past + ids.len()).next_multiple_of(256),
             first,
@@ -285,6 +391,11 @@ impl Target {
         if self.shape.as_ref() != Some(&s) {
             self.build(s)?;
         }
+        let keep = if verify {
+            keep * ids.len() as i32
+        } else {
+            keep
+        };
         self.logits.resize(keep as usize, 0.);
         self.selected.resize(keep as usize, 0);
         ensure!(
@@ -300,7 +411,6 @@ impl Target {
             },
             "LM forward failed"
         );
-        self.prefix.extend_from_slice(ids);
         Ok(())
     }
 }
@@ -309,6 +419,67 @@ impl Target {
 mod tests {
     use super::*;
     use tokenizers::Tokenizer;
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires SM120 and prepared ACE and DSpark weights"]
+    fn sm120_draft_commits_match_serial_decode() -> Result<()> {
+        let dir = Path::new(".runtime/gguf");
+        let mut model = Target::open(&dir.join("lm-Q4_K_M.gguf"), 2, 512, false)?;
+        let ids: Vec<_> = (0..384).map(|p| 248077 + p * 31337 % 32768).collect();
+        let scores = |model: &Target, row: usize| {
+            let mut pairs: Vec<_> = model
+                .selected
+                .iter()
+                .copied()
+                .zip(model.logits.iter().map(|x| x.to_bits()))
+                .skip(row * 183)
+                .take(183)
+                .collect();
+            pairs.sort_unstable();
+            pairs
+        };
+        model.forward(&ids[..128], 248044, 32801, 183)?;
+        let mut reference = Vec::new();
+        for id in &ids[128..] {
+            model.forward(&[*id], 248044, 32801, 183)?;
+            reference.push(scores(&model, 0));
+        }
+        model.reset();
+        model.enable_dspark(&dir.join("dspark.gguf"))?;
+        for width in [2, 3] {
+            model.reset();
+            model.forward(&ids[..128], 248044, 32801, 183)?;
+            let mut draft = [0; 2];
+            model.propose(ids[128], 248077, &mut draft[..width - 1])?;
+            assert!(
+                draft[..width - 1]
+                    .iter()
+                    .all(|id| (248077..280845).contains(id))
+            );
+            let mut step = 0;
+            while model.prefix.len() + width < ids.len() {
+                let at = model.prefix.len();
+                if at % 256 + width > 256 {
+                    model.forward(&[ids[at]], 248044, 32801, 183)?;
+                    continue;
+                }
+                // Force every acceptance length, including rejection at the
+                // first proposal, then check every logit after the rollback.
+                model.verify(&ids[at..at + width], 248044, 32801, 183)?;
+                for row in 0..width {
+                    assert_eq!(scores(&model, row), reference[at + row - 128]);
+                }
+                model.commit(&ids[at..at + step % width + 1])?;
+                step += 1;
+            }
+        }
+        model.disable_dspark();
+        let at = model.prefix.len();
+        model.forward(&[ids[at]], 248044, 32801, 183)?;
+        assert_eq!(scores(&model, 0), reference[at - 128]);
+        Ok(())
+    }
 
     #[cfg(feature = "cuda")]
     #[test]

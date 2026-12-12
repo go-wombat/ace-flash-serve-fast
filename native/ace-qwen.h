@@ -33,3 +33,12 @@ inline const void *packed_input(const ggml_tensor *x) {
     return static_cast<const float *>(x->data) + hidden;
 }
 } // namespace ace_qwen
+
+// Verification saves all candidate states until the sampler selects a prefix.
+struct AceCommit {
+    struct Row {
+        const float *snapshot, *joined;
+        float *state, *history;
+    } rows[30]; // 3/4 of at most 40 logical layers
+};
+extern "C" bool ace_commit_cuda(const AceCommit *data, int layers, int stride);

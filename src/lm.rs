@@ -1,11 +1,12 @@
-use crate::target::Target;
+use crate::{DSpark, target::Target};
 use anyhow::{Context, Result, anyhow, ensure};
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokenizers::Tokenizer;
 
 pub struct Lm {
     target: Target,
+    draft: Option<(DSpark, PathBuf)>,
     tokenizer: Tokenizer,
     context: usize,
     first: i32,
@@ -36,6 +37,7 @@ impl Lm {
         let target = Target::open(&dir.join("lm-Q4_K_M.gguf"), depth, context, offload)?;
         Ok(Self {
             target,
+            draft: None,
             tokenizer,
             context,
             first,
@@ -44,6 +46,11 @@ impl Lm {
             end,
             think,
         })
+    }
+    pub fn enable_dspark(&mut self, weights: &Path, mode: DSpark) -> Result<()> {
+        self.target.enable_dspark(weights)?;
+        self.draft = Some((mode, weights.to_owned()));
+        Ok(())
     }
     pub fn park(&mut self) {
         self.target.park();
@@ -92,9 +99,13 @@ impl Lm {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut history = Vec::with_capacity(limit);
         let mut candidates = Vec::with_capacity(keep as usize);
-        for i in 0..limit {
+        // Speculation never draws from the target RNG. Only committed output
+        // advances the same nucleus sampler used for one-token decoding.
+        let mut sample_row = |target: &Target, row: usize, history: &[i32]| -> Result<i32> {
             candidates.clear();
-            for (&offset, &score) in self.target.selected.iter().zip(&self.target.logits) {
+            let from = row * keep as usize;
+            let ids = &target.selected[from..from + keep as usize];
+            for (&offset, &score) in ids.iter().zip(&target.logits[from..]) {
                 let id = start + offset;
                 if !score.is_finite()
                     || (music && id < self.first && id != self.eos && id != self.end)
@@ -145,18 +156,85 @@ impl Lm {
                     break;
                 }
             }
-            if id == self.eos || id == self.end || (!music && id == self.think) {
-                return Ok(Some(id));
+            Ok(id)
+        };
+        let speculate = music && self.target.has_dspark();
+        let adaptive = matches!(self.draft, Some((DSpark::Auto, _)));
+        let mut block = [0; 3];
+        let mut rows = 1;
+        let mut rounds = 0usize;
+        let mut accepted = 0;
+        let mut proposed = 0;
+        let mut stop = None;
+        let mut width = if speculate { 2 } else { 1 };
+        let mut hits = 0;
+        while history.len() < limit {
+            let from = history.len();
+            for row in 0..rows {
+                let id = sample_row(&self.target, row, &history)?;
+                if id == self.eos || id == self.end || (!music && id == self.think) {
+                    stop = Some(id);
+                    break;
+                }
+                history.push(id);
+                if row + 1 == rows || id != block[row + 1] {
+                    break;
+                }
+                accepted += 1;
+                hits += 1;
             }
-            emit(id, &mut self.target)?;
-            history.push(id);
-            if i + 1 < limit {
-                self.target.forward(&[id], start, count, keep)?;
+            // The input anchor is always valid. Install only accepted state
+            // before a streaming callback can park the model or free its graph.
+            if rows > 1 {
+                let used = history.len() - from + usize::from(stop.is_some());
+                self.target.commit(&block[..used])?;
+                // Verification costs about 1.6 single steps on SM120. Check
+                // accepted *extra tokens per round*, including partial hits.
+                if rounds.is_multiple_of(64) {
+                    if adaptive && hits < 32 {
+                        self.target.disable_dspark();
+                        width = 1;
+                    } else {
+                        width = if hits >= 32 { 3 } else { 2 };
+                    }
+                    hits = 0;
+                }
+            }
+            for &id in &history[from..] {
+                emit(id, &mut self.target)?;
+            }
+            if stop.is_some() || history.len() == limit {
+                break;
+            }
+            block[0] = *history.last().unwrap();
+            let remaining = limit - history.len();
+            let in_bucket = 256 - self.target.prefix.len() % 256;
+            rows = width.min(remaining).min(in_bucket);
+            if rows == 1 {
+                self.target.forward(&block[..1], start, count, keep)?;
+            } else {
+                self.target
+                    .propose(block[0], self.first, &mut block[1..rows])?;
+                self.target.verify(&block[..rows], start, count, keep)?;
+                rounds += 1;
+                proposed += rows - 1;
             }
         }
-        Ok(None)
+        if speculate {
+            let status = if width == 1 { " | serial fallback" } else { "" };
+            eprintln!(
+                "DSpark | {rounds} rounds | {accepted}/{proposed} draft tokens accepted{status}"
+            );
+        }
+        Ok(stop)
     }
     pub fn plan(&mut self, prefix: &[i32], seed: u64) -> Result<String> {
+        if let Some((_, path)) = &self.draft
+            && !self.target.has_dspark()
+        {
+            self.target.reset();
+            self.target.enable_dspark(path)?;
+        }
         let mut ids = Vec::new();
         let stop = self.sample(prefix, 1024, seed, false, |id, _| {
             ids.push(id as u32);

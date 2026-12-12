@@ -10,8 +10,10 @@
 #include <memory>
 
 using T = ggml_tensor;
+#include "dspark.h"
 struct Bank {
   T *k{}, *v{}, *conv{}, *state{};
+  T *snapshots{}, *joined{};
 };
 struct Target {
   GGUFModel file{};
@@ -31,6 +33,9 @@ struct Target {
   ggml_cgraph *graph{};
   T *ids{}, *pos{}, *indices{}, *mask{}, *logits{}, *selected{};
   int n{}, bucket{};
+  bool verify{};
+  std::unique_ptr<DSpark> draft;
+  std::array<T *, 5> taps{};
   std::vector<Bank> banks;
   std::vector<int32_t> positions;
   std::vector<int64_t> rows;
@@ -41,6 +46,7 @@ struct Target {
       ggml_free(ctx);
       ggml_backend_sched_free(sched);
     }
+    draft.reset();
     ggml_backend_buffer_free(storage);
     ggml_free(cache);
     wctx_free(&weights);
@@ -171,6 +177,47 @@ extern "C" bool ace_target_park(Target *t) {
   return true;
 }
 #endif
+extern "C" bool ace_enable_dspark(Target *t, const char *path, int context) {
+  auto d = std::make_unique<DSpark>();
+  if (!t->bp.has_gpu || !d->load(path, t->bp, context)) return false;
+  t->draft = std::move(d);
+  return true;
+}
+extern "C" void ace_disable_dspark(Target *t) {
+#ifdef ACE_REQUIRE_CUDA
+  // The graph references draft weights. Keep the committed target banks
+  // and vocabulary so serial decode can resume without replaying the prefix.
+  release_render_graph(t->ctx, t->sched, t->bp, 8192);
+  t->graph = nullptr;
+  t->verify = false;
+  t->draft.reset();
+#endif
+}
+extern "C" bool ace_propose(Target *t, int past, int token, int n, int32_t *out) {
+  return t->draft && t->draft->propose(past, token, n, out);
+}
+extern "C" void ace_tap(Target *t, int slot, T *hidden) {
+  t->taps[slot] = hidden;
+}
+extern "C" bool ace_commit(Target *t, int used) {
+#ifdef ACE_REQUIRE_CUDA
+  if (!t->verify || used < 1 || used > t->n) return false;
+  AceCommit data{};
+  int layers = 0;
+  for (auto &b : t->banks) {
+    if (!b.state) continue;
+    // ggml numbers the newest snapshot zero. History is [3 + n, 6144].
+    auto offset = 2048 * t->n + (t->n - used) * ggml_nelements(b.state);
+    data.rows[layers++] = {static_cast<float *>(b.snapshots->data) + offset,
+                           static_cast<float *>(b.joined->data) + used,
+                           static_cast<float *>(b.state->data),
+                           static_cast<float *>(b.conv->data)};
+  }
+  return ace_commit_cuda(&data, layers, 3 + t->n);
+#else
+  return false;
+#endif
+}
 extern "C" void ace_target_reset(Target *t) {
   ggml_backend_buffer_clear(t->storage, 0);
 }
@@ -181,7 +228,7 @@ extern "C" T *ace_weight(Target *t, const char *name) {
   return ggml_get_tensor(t->weights.ctx, name);
 }
 extern "C" ggml_context *ace_graph_begin(Target *t, int n, int bucket,
-                                         int table_first, int count) {
+                                         int table_first, int count, bool verify) {
   ggml_backend_sched_reset(t->sched);
   if (t->ctx)
     ggml_free(t->ctx);
@@ -200,6 +247,7 @@ extern "C" ggml_context *ace_graph_begin(Target *t, int n, int bucket,
   auto *c = t->ctx;
   t->graph = ggml_new_graph_custom(c, 8192, false);
   t->n = n;
+  t->verify = verify;
   t->bucket = bucket;
   t->ids = ggml_new_tensor_1d(c, GGML_TYPE_I32, n);
   t->pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, n);
@@ -213,21 +261,34 @@ extern "C" T *ace_embed(Target *t, T *position_table) {
   return position_table ? ggml_get_rows(t->ctx, position_table, t->pos)
                         : ggml_get_rows(t->ctx, t->table, t->ids);
 }
+extern "C" T *ace_loop_projection(Target *t, T *w, T *x) {
+  auto *c = t->ctx;
+  if (!t->verify) return ggml_mul_mat(c, w, x);
+  T *all = nullptr;
+  for (int i = 0; i < t->n; ++i) {
+    auto *row = ggml_mul_mat(c, w, ggml_view_1d(c, x, 2048, i * x->nb[1]));
+    all = all ? ggml_concat(c, all, row, 1) : row;
+  }
+  return all;
+}
 extern "C" T *ace_head(Target *t, T *hidden, int first, int count) {
   auto *c = t->ctx;
   auto *table = t->table;
   auto *rows = ggml_view_2d(c, table, 2048, count, table->nb[1],
                             size_t(first - t->table_first) * table->nb[1]);
+  if (t->verify) return ggml_mul_mat(c, rows, hidden);
   return ggml_mul_mat(
       c, rows, ggml_view_1d(c, hidden, 2048, (t->n - 1) * hidden->nb[1]));
 }
 extern "C" bool ace_graph_finish(Target *t, T *logits, int keep) {
   t->selected = ggml_top_k(t->ctx, logits, keep);
-  t->logits = ggml_get_rows(
-      t->ctx, ggml_reshape_2d(t->ctx, logits, 1, logits->ne[0]), t->selected);
+  auto *scores = ggml_reshape_3d(t->ctx, logits, 1, logits->ne[0], logits->ne[1]);
+  t->logits = ggml_get_rows(t->ctx, scores, t->selected);
   ggml_set_output(t->selected);
   ggml_set_output(t->logits);
   ggml_build_forward_expand(t->graph, t->logits);
+  if (t->draft)
+    t->draft->append(t->ctx, t->graph, t->taps, t->pos, t->indices);
   return ggml_backend_sched_alloc_graph(t->sched, t->graph);
 }
 extern "C" bool ace_graph_run(Target *t, const int32_t *ids, int past,
@@ -265,13 +326,27 @@ extern "C" T *ace_attention(Target *t, int layer, T *qg, T *k, T *v, T *qw,
     return ggml_cont(
         c, ggml_view_3d(c, qg, 256, 8, n, qg->nb[1], qg->nb[2], offset));
   };
-  auto rope = [&](T *x, T *w) {
-    return ggml_rope_ext(c, dit_norm(c, x, w, 1e-6f), t->pos, nullptr, 64,
+  auto rope = [&](T *x, T *w, T *pos) {
+    return ggml_rope_ext(c, dit_norm(c, x, w, 1e-6f), pos, nullptr, 64,
                          GGML_ROPE_TYPE_NEOX, 0, 1e7f, 1, 0, 1, 0, 0);
   };
-  auto *q = ggml_permute(c, rope(half(0), qw), 0, 2, 1, 3);
+  auto *q = ggml_permute(c, rope(half(0), qw, t->pos), 0, 2, 1, 3);
   auto *gate = ggml_reshape_2d(c, half(256 * 4), 2048, n);
-  k = rope(ggml_reshape_3d(c, k, 256, 2, n), kw);
+  if (t->verify) {
+    // Fused RMSNorm + NeoX uses a different reduction for multiple
+    // positions. Keep the 256-thread decode reduction for each key.
+    T *all = nullptr;
+    for (int i = 0; i < n; ++i) {
+      auto *pos = ggml_view_1d(c, t->pos, 1, i * sizeof(int32_t));
+      ggml_build_forward_expand(t->graph, pos);
+      auto *row = ggml_view_2d(c, k, 256, 2, 256 * sizeof(float), i * k->nb[1]);
+      auto *rotated = rope(row, kw, pos);
+      all = all ? ggml_concat(c, all, rotated, 2) : rotated;
+    }
+    k = all;
+  } else {
+    k = rope(ggml_reshape_3d(c, k, 256, 2, n), kw, t->pos);
+  }
   auto cached = [&](T *bank, T *x) {
     auto *updated =
         ggml_set_rows(c, bank, ggml_reshape_2d(c, x, 512, n), t->indices);
@@ -279,13 +354,30 @@ extern "C" T *ace_attention(Target *t, int layer, T *qg, T *k, T *v, T *qw,
     return ggml_permute(c, kv, 0, 2, 1, 3);
   };
   auto &b = t->banks[layer];
-  auto *attn = dit_sdpa(c, q, cached(b.k, k), cached(b.v, v), t->mask);
+  auto *keys = cached(b.k, k), *values = cached(b.v, v);
+  T *attn = nullptr;
+  if (t->verify) {
+    // Match the one-query attention kernel and its reduction order.
+    for (int i = 0; i < n; ++i) {
+      auto *qi = ggml_view_3d(c, q, 256, 1, 8, q->nb[1], q->nb[2], i * q->nb[1]);
+      auto *mask = ggml_view_1d(c, t->mask, t->bucket, i * t->mask->nb[1]);
+      auto *row = ggml_reshape_2d(c, dit_sdpa(c, qi, keys, values, mask), 2048, 1);
+      attn = attn ? ggml_concat(c, attn, row, 1) : row;
+    }
+  } else {
+    attn = dit_sdpa(c, q, keys, values, t->mask);
+  }
   return ggml_mul(c, ggml_reshape_2d(c, attn, 2048, n), ggml_sigmoid(c, gate));
 }
 static T *delta_scan(Target *t, Bank &b, T *q, T *k, T *v, T *g, T *beta) {
   auto *c = t->ctx;
-  auto *scan = ggml_gated_delta_net(c, q, k, v, g, beta, b.state, 1);
+  auto *scan = ggml_gated_delta_net(c, q, k, v, g, beta, b.state, t->verify ? t->n : 1);
   const int count = t->n * 2048;
+  if (t->verify) {
+    b.snapshots = scan;
+    ggml_set_output(scan);
+    return ggml_reshape_3d(c, ggml_view_1d(c, scan, count, 0), 128, 16, t->n);
+  }
   auto *next = ggml_view_1d(c, scan, ggml_nelements(b.state), count * sizeof(float));
   // Keep the copy adjacent so ggml writes the final state straight to cache.
   auto *state_row = ggml_view_1d(c, b.state, ggml_nelements(b.state), 0);
@@ -362,8 +454,13 @@ extern "C" T *ace_recurrent(Target *t, int layer, T *qkvz, T *ba, T *kernel,
   auto *z =
       ggml_reshape_3d(c, ggml_cont(c, part(qkvz, 2048, 6144)), 128, 16, n);
   auto *joined = ggml_concat(c, b.conv, ggml_transpose(c, qkv), 0);
-  auto *tail = ggml_view_2d(c, joined, 3, 6144, joined->nb[1], size_t(n) * 4);
-  ggml_build_forward_expand(t->graph, ggml_cpy(c, tail, b.conv));
+  if (t->verify) {
+    b.joined = joined;
+    ggml_set_output(joined);
+  } else {
+    auto *tail = ggml_view_2d(c, joined, 3, 6144, joined->nb[1], size_t(n) * 4);
+    ggml_build_forward_expand(t->graph, ggml_cpy(c, tail, b.conv));
+  }
   auto *mixed = ggml_silu(c, ggml_ssm_conv(c, joined, kernel));
   auto head = [&](int i) {
     return ggml_view_3d(c, mixed, 128, 16, n, 128 * 4, mixed->nb[1],

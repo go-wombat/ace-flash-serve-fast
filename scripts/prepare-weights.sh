@@ -7,6 +7,11 @@ out=$root/gguf
 raw=$root/models
 model=ACE-Music/ACE-Music-V1-Flash
 revision=5d871e92f030e22ff9f2f8b1c61c78ffc7de6549
+case "$*" in
+    "") dspark=0 ;;
+    --dspark) dspark=1 ;;
+    *) echo "usage: $0 [--dspark]" >&2; exit 2 ;;
+esac
 mkdir -p "$out" "$raw"
 exec 9>"$root/prepare.lock"
 flock 9
@@ -14,19 +19,34 @@ flock 9
 complete() {
     test -s "$out/$1" && test -f "$out/$1.complete"
 }
-if complete lm-Q4_K_M.gguf && complete dit.gguf && complete decoder.gguf && test -s "$out/refiner.sha256" && test -s "$out/tokenizer.json"; then exit 0; fi
+ready() {
+    complete lm-Q4_K_M.gguf && complete dit.gguf && complete decoder.gguf &&
+        test -s "$out/refiner.sha256" && test -s "$out/tokenizer.json"
+}
+if ready && { test "$dspark" = 0 || complete dspark.gguf; }; then exit 0; fi
 llama=$root/src/llama
 ace=$root/src/ace
 uv venv --allow-existing --python 3.11 "$root/conversion"
 python=$root/conversion/bin/python
 uv pip install --python "$python" -r "$llama/requirements/requirements-convert_hf_to_gguf.txt" safetensors huggingface_hub
+export PYTHONPATH="$llama/gguf-py:$ace"
+if test "$dspark" = 1 && ! complete dspark.gguf; then
+    "$python" - "$raw" "$model" "$revision" <<'PY'
+from huggingface_hub import hf_hub_download
+import sys
+hf_hub_download(sys.argv[2], "drafter/model.safetensors", revision=sys.argv[3], local_dir=sys.argv[1])
+PY
+    "$python" scripts/pack-dspark.py "$raw/drafter/model.safetensors" "$out/dspark.part"
+    mv "$out/dspark.part" "$out/dspark.gguf"
+    touch "$out/dspark.gguf.complete"
+fi
+if ready; then exit 0; fi
 "$python" - "$raw" "$model" "$revision" <<'PY'
 from huggingface_hub import snapshot_download
 import sys
 snapshot_download(sys.argv[2],revision=sys.argv[3],local_dir=sys.argv[1],
                   allow_patterns=["lm/*","dit/*","decoder/*","config.json","LICENSE*"])
 PY
-export PYTHONPATH="$llama/gguf-py:$ace"
 if ! complete lm-Q4_K_M.gguf; then
     # Patch a temporary source tree so the runtime's pinned input stays immutable.
     src=$(mktemp -d "$root/quantize-src.XXXXXX")

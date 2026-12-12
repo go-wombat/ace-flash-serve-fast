@@ -109,3 +109,17 @@ static void dispatch(ggml_backend_cuda_context &ctx, ggml_tensor *dst) {
     }
 }
 } // namespace ace_qwen
+
+// Commit all recurrent layers in one launch. KV caches only need a cursor change.
+static __global__ void ace_commit_prefix(AceCommit data, int stride) {
+    const auto &r = data.rows[blockIdx.y];
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    r.state[i] = r.snapshot[i];
+    if (i < 6144 * 3) r.history[i] = r.joined[(i / 3) * stride + i % 3];
+}
+
+extern "C" bool ace_commit_cuda(const AceCommit *data, int layers, int stride) {
+    const dim3 grid(128 * 128 * 16 / 256, layers);
+    ace_commit_prefix<<<grid, 256>>>(*data, stride);
+    return cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(nullptr) == cudaSuccess;
+}
