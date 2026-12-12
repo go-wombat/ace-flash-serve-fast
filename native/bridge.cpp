@@ -22,6 +22,7 @@ struct Audio {
 #ifdef ACE_REQUIRE_CUDA
   WeightCtx parked{};
   RamWeights ram, decoder_ram;
+  int spectrum_front{};
   ~Audio() { wctx_free(&parked); }
 #endif
 };
@@ -163,23 +164,43 @@ extern "C" float ace_window(Audio *a, const int32_t *ids, int n, uint64_t seed,
 extern "C" void ace_velocity(Audio *a, const float *x, float t, float *v) {
   dit_velocity(&a->dit, a->condition, x, t, v);
 }
-extern "C" bool ace_spectrum(Audio *a, const float *latent, int frames,
-                             float *left, float *right, size_t count) {
+extern "C" int ace_spectrum(Audio *a, const float *latent, int frames, int front, int back,
+                            float *left, float *right, size_t capacity) {
   auto &m = a->codec;
+  int keep = frames;
 #ifdef ACE_REQUIRE_CUDA
   if (!a->decoder_ram.load(m.weights, m.backends.backend))
-    return false;
-#endif
+    return 0;
+  // The smallest remaining 3x3 convolution has 16 thread blocks per
+  // latent row. Keep ggml's single-partition FP32 reduction on this GPU.
+  const int trim = front + back;
+  if (trim > 0 && frames == 128 && trim <= 96 && ace_sm120()) {
+    int id, sms;
+    if (cudaGetDevice(&id) == cudaSuccess &&
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, id) == cudaSuccess &&
+        (frames - trim) * 16 >= 8 * sms)
+      keep -= trim;
+  }
+  if (keep == frames) front = 0;
+  if (m.graph_frames != frames || m.left->ne[1] != 4 * keep || a->spectrum_front != front) {
+    audio_decoder_build(&m, frames, front, frames - keep);
+    a->spectrum_front = front;
+  }
+#else
+  (void)front;
+  (void)back;
   if (m.graph_frames != frames)
     audio_decoder_build(&m, frames);
-  if (ggml_nelements(m.left) != int64_t(count) ||
+#endif
+  const size_t count = size_t(keep) * 4 * 4096;
+  if (count > capacity || ggml_nelements(m.left) != int64_t(count) ||
       ggml_nelements(m.right) != int64_t(count))
-    return false;
+    return 0;
   ggml_backend_tensor_set(m.input, latent, 0,
                           size_t(frames) * 128 * sizeof(float));
   if (ggml_backend_sched_graph_compute(m.sched, m.graph) != GGML_STATUS_SUCCESS)
-    return false;
+    return 0;
   ggml_backend_tensor_get(m.left, left, 0, count * sizeof(float));
   ggml_backend_tensor_get(m.right, right, 0, count * sizeof(float));
-  return true;
+  return keep;
 }

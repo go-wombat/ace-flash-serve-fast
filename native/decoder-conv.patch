@@ -10,16 +10,30 @@
 
  struct conv_params {
      const int64_t IW, IH;
-@@ -13,6 +13,8 @@
-     const int64_t B;
+@@ -14,6 +14,8 @@
      const int64_t TOTAL;
  };
-+
-+#include "ace-conv.cuh"
 
++#include "ace-conv.cuh"
++
  struct kernel_bounds {
      int64_t y_min, y_max;
-@@ -358,7 +360,9 @@
+     int64_t x_min, x_max;
+@@ -348,6 +350,13 @@
+     const float *       X_D    = (const float *) input->data;
+     float *             Y_D    = (float *) dst->data;
+
++    // Seven inputs denote a fused upsampler. Its last stage emits the
++    // already padded FP16 input for the stereo spectrum filter.
++    if (dst->op == GGML_OP_CUSTOM && (dst->src[6] || input->type == GGML_TYPE_F16)) {
++        ace_decoder_head(ctx, dst);
++        return;
++    }
++
+     GGML_ASSERT(input->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+     GGML_ASSERT(ggml_is_contiguous(input));
+     GGML_ASSERT(ggml_is_contiguous(kernel));
+@@ -358,7 +367,9 @@
 
      cudaStream_t st = ctx.stream();
 
@@ -30,7 +44,7 @@
      const int       ST_X = p[0];  // stride_x
      const int       ST_Y = p[1];  // stride_y
      const int       PD_X = p[2];  // padding_x
-@@ -407,8 +411,16 @@
+@@ -407,8 +418,16 @@
 
          ggml_cuda_pool_alloc<half> x_half(ctx.pool(), padded_total);
          // Match im2col's F16 input precision, but expand patches only in shared memory and accumulate in F32.
@@ -48,7 +62,7 @@
          } else {
              conv2d_pad_f16<<<(padded_total + 255) / 256, 256, 0, st>>>(X_D, x_half.get(), int(IW), int(IH), pw, ph,
                                                                         PD_X, PD_Y, padded_total);
-@@ -439,6 +451,9 @@
+@@ -439,6 +458,9 @@
          const int     split_k = int(std::min({ int64_t(32), int64_t(65535) / B, (IC * KW * KH + 63) / 64,
                                                 std::max(int64_t(1), (target + blocks - 1) / blocks) }));
 
@@ -58,7 +72,7 @@
          ggml_cuda_pool_alloc<float> partial(ctx.pool());
          float *                     result = split_k == 1 ? Y_D : partial.alloc(total * split_k);
          const dim3                  block(device.warp_size, 4);
-@@ -455,6 +470,7 @@
+@@ -455,6 +477,7 @@
          return;
      }
 

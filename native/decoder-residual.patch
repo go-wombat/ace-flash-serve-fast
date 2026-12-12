@@ -30,7 +30,13 @@
          exit(1);
      }
      gf_close(&gf);
-@@ -173,15 +175,40 @@
+@@ -169,19 +171,59 @@
+
+ static struct ggml_tensor * audio_decoder_block(struct ggml_context *     ctx,
+                                                 const AudioDecoderBlock & b,
+-                                                struct ggml_tensor *      x) {
++                                                struct ggml_tensor *      x,
++                                                ggml_tensor *            head = nullptr) {
      const int64_t        frequency = x->ne[0] * b.stride_freq, time = x->ne[1] * b.stride_time;
      // Shortcut: the 1x1 projection, then nearest upsampling (the two commute).
      struct ggml_tensor * shortcut = audio_decoder_conv(ctx, b.shortcut_w, x, 0);
@@ -61,6 +67,20 @@
 +        h->ne[0] == shortcut->ne[0] + 1 && h->ne[1] == shortcut->ne[1] + (st > 1) &&
 +        h->ne[2] == shortcut->ne[2] * sf * st && ggml_nelements(b.bias) == shortcut->ne[2] &&
 +        shortcut->ne[2] <= 65535 && ggml_nelements(h) <= INT32_MAX && frequency * time * shortcut->ne[2] <= INT32_MAX) {
++        // A 2x3 upsampler can interleave and add the skip in its MMA epilogue.
++        // Match the exact single-partition shapes before dropping the raw output.
++        if (st == 1 && time >= 64 && time <= 512 && h->op == GGML_OP_CUSTOM && h->src[4] &&
++            b.upsample_w->type == GGML_TYPE_F16 && b.upsample_w->ne[0] == 2 && b.upsample_w->ne[1] == 3 &&
++            b.upsample_w->ne[2] == shortcut->ne[2]) {
++            ggml_tensor * args[] = {b.upsample_w, h->src[1], b.alpha, b.inverse_beta, b.conv1_b, shortcut, b.bias};
++            if (shortcut->ne[2] == 256 && ((sf == 4 && frequency == 512) || (sf == 2 && frequency == 1024))) {
++                return ggml_custom_4d(ctx, GGML_TYPE_F32, frequency, time, 256, 1, args, 7, ace_snake_conv, 1, nullptr);
++            }
++            if (head && sf == 2 && frequency == 2048 && shortcut->ne[2] == 128 && head->type == GGML_TYPE_F16 &&
++                head->ne[0] == 7 && head->ne[1] == 7 && head->ne[2] == 128 && head->ne[3] == 2 && ggml_is_contiguous(head)) {
++                return ggml_custom_4d(ctx, GGML_TYPE_F16, frequency + 6, time + 6, 128, 1, args, 7, ace_snake_conv, 1, nullptr);
++            }
++        }
 +        ggml_tensor *inputs[] = {h, shortcut, b.bias};
 +        return ggml_custom_4d(ctx, GGML_TYPE_F32, frequency, time, shortcut->ne[2], 1,
 +                              inputs, 3, ace_decoder_residual_cpu, GGML_N_TASKS_MAX, nullptr);
@@ -77,3 +97,37 @@
      h                      = audio_decoder_depth_to_space(ctx, h, b.stride_time, b.stride_freq);
      if (b.stride_freq > 1 || b.stride_time > 1) {
          const size_t offset = (b.stride_freq > 1 ? b.stride_freq / 2 : 0) * h->nb[0] +
+@@ -191,7 +233,7 @@
+     return audio_decoder_bias(ctx, ggml_add(ctx, h, shortcut), b.bias);
+ }
+
+-static void audio_decoder_build(AudioDecoder * m, int frames) {
++static void audio_decoder_build(AudioDecoder * m, int frames, int front = 0, int trim = 0) {
+     if (m->graph_ctx) {
+         ggml_backend_sched_reset(m->sched);
+         ggml_free(m->graph_ctx);
+@@ -226,9 +268,22 @@
+     for (int side = 0; side < 2; side++) {
+         struct ggml_tensor * y = stream[side];
+         for (int i = 1; i < 8; i++) {
+-            y = audio_decoder_block(ctx, m->block[i], y);
++            y = audio_decoder_block(ctx, m->block[i], y, i == 7 ? m->output_w : nullptr);
++            // Keep the bottleneck and both temporal upsamplers at the original
++            // size. Later layers only mix nearby rows at four times the rate.
++            if (i == 2 && trim) {
++                const int drop = trim * 4;
++                y = ggml_cont(ctx, ggml_view_3d(ctx, y, y->ne[0], y->ne[1] - drop, y->ne[2],
++                                                 y->nb[1], y->nb[2], front * 4 * y->nb[1]));
++            }
++        }
++        if (y->type == GGML_TYPE_F16) {
++            ggml_tensor * args[] = {m->output_w, y};
++            y = ggml_custom_4d(ctx, GGML_TYPE_F32, 2048, y->ne[1] - 6, 2, 1, args, 2, ace_snake_conv, 1, nullptr);
++        } else {
++            y = audio_decoder_conv(ctx, m->output_w, y, 3);
+         }
+-        y = audio_decoder_bias(ctx, audio_decoder_conv(ctx, m->output_w, y, 3), m->output_b);
++        y = audio_decoder_bias(ctx, y, m->output_b);
+         ggml_set_output(y);
+         stream[side] = y;  // [fft_size / 2, 4 * frames, 2]: real and imaginary
+     }

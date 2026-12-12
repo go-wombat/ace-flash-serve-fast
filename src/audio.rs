@@ -50,10 +50,12 @@ unsafe extern "C" {
         audio: *mut c_void,
         latent: *const f32,
         n: i32,
+        front: i32,
+        back: i32,
         left: *mut f32,
         right: *mut f32,
         count: usize,
-    ) -> bool;
+    ) -> i32;
 }
 
 pub struct Audio {
@@ -202,25 +204,37 @@ impl Audio {
         Ok(state)
     }
 
-    fn decode_chunk(&mut self, latent: &[f32]) -> Result<&[f32]> {
+    fn decode_chunk(
+        &mut self,
+        latent: &[f32],
+        front: usize,
+        back: usize,
+    ) -> Result<(&[f32], usize)> {
         let n = latent.len() / DIM;
         let bins = n * 4 * 4096;
         self.left.resize(bins, 0.);
         self.right.resize(bins, 0.);
+        let kept = unsafe {
+            ace_spectrum(
+                self.handle.as_ptr(),
+                latent.as_ptr(),
+                n as i32,
+                front as i32,
+                back as i32,
+                self.left.as_mut_ptr(),
+                self.right.as_mut_ptr(),
+                bins,
+            )
+        } as usize;
         ensure!(
-            unsafe {
-                ace_spectrum(
-                    self.handle.as_ptr(),
-                    latent.as_ptr(),
-                    n as i32,
-                    self.left.as_mut_ptr(),
-                    self.right.as_mut_ptr(),
-                    bins,
-                )
-            },
+            kept == n || (kept > 0 && kept + front + back == n),
             "decoder graph or output shape failed"
         );
-        Ok(self.istft.synthesize(&self.left, &self.right, n * 4))
+        let bins = kept * 4 * 4096;
+        let pcm = self
+            .istft
+            .synthesize(&self.left[..bins], &self.right[..bins], kept * 4);
+        Ok((pcm, if kept == n { 0 } else { front }))
     }
 
     pub(crate) fn decode(
@@ -243,24 +257,41 @@ impl Audio {
                 .iter()
                 .position(|&offset| offset == start)
                 .filter(|&i| !overlap.blocks[i].is_empty());
-            let pcm = if let Some(i) = reuse {
-                &overlap.blocks[i]
+            let stable = if start == last { end } else { end - guard };
+            let (pcm, skipped) = if let Some(i) = reuse {
+                (&overlap.blocks[i][..], 0)
             } else {
-                let samples = self.decode_chunk(&latent[start * DIM..end * DIM])?;
-                // Save the two blocks wholly inside the next window's locked prefix.
-                if aligned
-                    && !final_window
-                    && let Some(i) = [OVERLAP_START, OVERLAP_START + STRIDE]
-                        .iter()
-                        .position(|&offset| offset == start)
-                {
+                let save = [OVERLAP_START, OVERLAP_START + STRIDE]
+                    .iter()
+                    .position(|&offset| offset == start)
+                    .filter(|_| aligned && !final_window);
+                // After both time upsamplers, five blocks reach 10 rows to
+                // either side. The output filter adds 3 and the iSTFT at most
+                // 5. Keep 6 latent rows (24 spectral rows) at each cut.
+                const HALO: usize = 6;
+                let back = if aligned {
+                    (end - stable).saturating_sub(HALO)
+                } else {
+                    0
+                };
+                let front = if aligned && save.is_none() {
+                    (written - start)
+                        .saturating_sub(HALO)
+                        .min(CHUNK - back - 32)
+                } else {
+                    0
+                };
+                let (samples, skipped) =
+                    self.decode_chunk(&latent[start * DIM..end * DIM], front, back)?;
+                // Cached blocks also serve the next window from their left edge.
+                if let Some(i) = save {
                     overlap.blocks[i].clear();
                     overlap.blocks[i].extend_from_slice(samples);
                 }
-                samples
+                (samples, skipped)
             };
-            let stable = if start == last { end } else { end - guard };
-            let piece = &pcm[(written - start) * SAMPLES * 2..(stable - start) * SAMPLES * 2];
+            let origin = start + skipped;
+            let piece = &pcm[(written - origin) * SAMPLES * 2..(stable - origin) * SAMPLES * 2];
             ensure!(
                 piece.iter().all(|s| s.is_finite()),
                 "decoder returned non-finite PCM"

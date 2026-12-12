@@ -1,5 +1,6 @@
 #pragma once
 #include "ace-snake.cuh"
+#include <type_traits>
 
 // Included by the pinned ggml CUDA convolution backend, after conv_params and mma.cuh.
 static constexpr int ace_spatial_group = 64;
@@ -67,9 +68,45 @@ static __device__ __forceinline__ void ace_load_seven_taps(
 #endif
 }
 
-template<int IW, int KW, int KH, int IC, int OC>
+// Only the halo is untouched by the upsampling stores.
+static __global__ void ace_clear_halo(half *out, int height) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int plane = (height + 6) * 2054;
+    half *base = out + blockIdx.y * plane;
+    if (i < 6 * 2054) {
+        base[i < 3 * 2054 ? i : i + height * 2054] = __float2half(0.f);
+    } else {
+        const int t = i - 6 * 2054;
+        if (t >= height) return;
+        half *row = base + (t + 3) * 2054;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) row[j] = row[2051 + j] = __float2half(0.f);
+    }
+}
+
+// Upsampling stores frequency phases as adjacent channels. Apply the
+// crop and residual directly to the accumulator, in the original order.
+// The last layer rounds once into the padded input of the 7x7 filter.
+template<int W, int SF, typename Out>
+static __device__ __forceinline__ void ace_emit_bin(Out *out, const float *skip,
+        const float *bias, float v, int co, int x, int height) {
+    const int c = co / SF, t = x / (W + 1);
+    const int f = SF * (x % (W + 1)) + co % SF - SF / 2;
+    if (unsigned(f) >= W * SF) return;
+    const float s = skip[(c * height + t) * W + f / SF];
+    const float y = __fadd_rn(__fadd_rn(v, s), bias[c]);
+    if constexpr (std::is_same_v<Out, half>) {
+        static_assert(W * SF == 2048);
+        out[(c * (height + 6) + t + 3) * 2054 + f + 3] = __float2half(y);
+    } else {
+        out[(c * height + t) * (W * SF) + f] = y;
+    }
+}
+
+template<int IW, int KW, int KH, int IC, int OC, int SF, typename Out>
 static __global__ void ace_conv_mma(const half *__restrict__ input, const half *__restrict__ weights,
-                                    float *__restrict__ output, int ih, int oh) {
+                                    Out *__restrict__ output, int ih, int oh,
+                                    const float *skip = nullptr, const float *bias = nullptr) {
 #if defined(TURING_MMA_AVAILABLE)
     using namespace ggml_cuda_mma;
     constexpr int ow = IW - KW + 1, reduction = IC * KW * KH;
@@ -145,24 +182,68 @@ static __global__ void ace_conv_mma(const half *__restrict__ input, const half *
 #pragma unroll
             for (int l = 0; l < acc.ne; ++l) {
                 const int co = m0 + wm + 16 * i + acc.get_i(l), x = n0 + wn + 16 * j + acc.get_j(l);
-                if (co < OC && x < positions) output[co * positions + x] = acc.x[l];
+                if (co >= OC || x >= positions) continue;
+                if constexpr (SF) {
+                    static_assert(KW == 2 && KH == 3 && OC == IC * SF);
+                    ace_emit_bin<IW - 2, SF>(output, skip, bias, acc.x[l], co, x, oh);
+                } else {
+                    output[co * positions + x] = acc.x[l];
+                }
             }
         }
 #else
-    GGML_UNUSED_VARS(input, weights, output, ih, oh);
+    GGML_UNUSED_VARS(input, weights, output, ih, oh, skip, bias);
     NO_DEVICE_CODE;
 #endif
+}
+
+template<int IW, int KW, int KH, int IC, int OC, int SF = 0, typename Out>
+static void ace_launch_conv(const half *input, const half *weights, Out *output, int ih, int oh,
+                            cudaStream_t stream, const float *skip = nullptr, const float *bias = nullptr) {
+    const int tiles = int(((IW - KW + 1) * oh + 63) / 64);
+    const dim3 grid = OC == 2 ? dim3(tiles) : dim3((OC / ace_channel_tile<OC>) * ace_spatial_group,
+                                                  (tiles + ace_spatial_group - 1) / ace_spatial_group);
+    ace_conv_mma<IW, KW, KH, IC, OC, SF><<<grid, dim3(32, ace_conv_warps<OC>), 0, stream>>>(
+        input, weights, output, ih, oh, skip, bias);
+}
+
+// The graph owns both the intermediate activation and the padded
+// spectrum input, so it can reuse memory from earlier decoder blocks.
+template<int W, int C, int SF, typename Out>
+static void ace_upsample(ggml_backend_cuda_context &ctx, ggml_tensor *dst, Out *out) {
+    auto src = [&](int i) { return static_cast<const float *>(dst->src[i]->data); };
+    const int h = int(dst->src[1]->ne[1]);
+    const auto st = ctx.stream();
+    ggml_cuda_pool_alloc<half> input(ctx.pool(), (W + 2) * (h + 2) * C);
+    ace_snake_pad<<<dim3((W + 255) / 256, h + 2, C), 256, 0, st>>>(
+        src(1), src(2), src(3), src(4), input.get(), W, h);
+    if constexpr (std::is_same_v<Out, half>) {
+        ace_clear_halo<<<dim3((6 * 2054 + h + 255) / 256, C), 256, 0, st>>>(out, h);
+    }
+    ace_launch_conv<W + 2, 2, 3, C, C * SF, SF>(input.get(), static_cast<const half *>(dst->src[0]->data),
+                                                 out, h + 2, h, st, src(5), src(6));
+}
+
+static void ace_decoder_head(ggml_backend_cuda_context &ctx, ggml_tensor *dst) {
+    const auto *input = dst->src[1];
+    if (input->type == GGML_TYPE_F16) {
+        const int h = int(dst->ne[1]);
+        ace_launch_conv<2054, 7, 7, 128, 2>(static_cast<const half *>(input->data),
+            static_cast<const half *>(dst->src[0]->data), static_cast<float *>(dst->data), h + 6, h, ctx.stream());
+    } else if (dst->type == GGML_TYPE_F16) {
+        ace_upsample<1024, 128, 2>(ctx, dst, static_cast<half *>(dst->data));
+    } else if (input->ne[0] == 512) {
+        ace_upsample<512, 256, 2>(ctx, dst, static_cast<float *>(dst->data));
+    } else {
+        ace_upsample<128, 256, 4>(ctx, dst, static_cast<float *>(dst->data));
+    }
 }
 
 template<int IW, int KW, int KH, int IC, int OC>
 static bool ace_try_conv_shape(const conv_params &p, const half *input, const half *weights, float *output,
                                cudaStream_t stream) {
     if (p.IW != IW || p.KW != KW || p.KH != KH || p.IC != IC || p.OC != OC) return false;
-    const int tiles = int((p.OW * p.OH + 63) / 64);
-    const dim3 grid = OC == 2 ? dim3(tiles) : dim3((OC / ace_channel_tile<OC>) * ace_spatial_group,
-                                                  (tiles + ace_spatial_group - 1) / ace_spatial_group);
-    ace_conv_mma<IW, KW, KH, IC, OC><<<grid, dim3(32, ace_conv_warps<OC>), 0, stream>>>(
-        input, weights, output, int(p.IH), int(p.OH));
+    ace_launch_conv<IW, KW, KH, IC, OC>(input, weights, output, int(p.IH), int(p.OH), stream);
     return true;
 }
 
