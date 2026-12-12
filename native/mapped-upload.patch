@@ -1,0 +1,31 @@
+--- a/weight-ctx.h
++++ b/weight-ctx.h
+@@ -12,6 +12,7 @@
+ 
+ #include "ggml-backend.h"
+ #include "ggml.h"
++#include "mapped-upload.h"
+ 
+ #include <cstddef>
+ #include <cstdio>
+@@ -27,6 +28,7 @@
+         const void *         src;
+         size_t               nbytes;
+         size_t               offset;  // byte offset into dst tensor (0 for regular loads)
++        bool                  mapped = false;
+     };
+ 
+     std::vector<PendingCopy> pending;
+@@ -61,7 +63,11 @@
+     ggml_backend_buffer_set_usage(wctx->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+     size_t total = 0;
+     for (auto & pc : wctx->pending) {
+-        ggml_backend_tensor_set(pc.tensor, pc.src, pc.offset, pc.nbytes);
++        if (pc.mapped) {
++            ace_upload_mapped(pc.tensor, pc.src, pc.offset, pc.nbytes);
++        } else {
++            ggml_backend_tensor_set(pc.tensor, pc.src, pc.offset, pc.nbytes);
++        }
+         total += pc.nbytes;
+     }
+     fprintf(stderr, "[WeightCtx] Loaded %zu tensors, %.1f MB into backend\n", wctx->pending.size(),

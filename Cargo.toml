@@ -1,0 +1,24 @@
+[package]
+name = "ace-flash"
+version = "0.1.0"
+edition = "2024"
+description = "Local ACE Music V1 Flash inference on NVIDIA CUDA"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
+rand = "0.9"
+hound = "3.5"
+rustfft = "6.4"
+serde = { version = "1", features = ["derive"] }
+serde_yaml_ng = "0.10"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[features]
+default = []
+cuda = []

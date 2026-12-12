@@ -1,0 +1,156 @@
+#pragma once
+
+// Included by the pinned ggml CUDA convolution backend, after conv_params and mma.cuh.
+static constexpr int ace_spatial_group = 64;
+
+static __global__ void ace_pad_rows(const float *input, half *output, int iw, int ih, int pw,
+                                    int ph, int px, int py) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y, c = blockIdx.z;
+    if (x >= pw) return;
+    const int ix = x - px, iy = y - py;
+    output[(c * ph + y) * pw + x] = __float2half(
+        unsigned(ix) < unsigned(iw) && unsigned(iy) < unsigned(ih) ? input[(c * ih + iy) * iw + ix] : 0.0f);
+}
+
+// The last decoder filter has seven horizontal taps and two output channels.
+// One warp reads 64 pixels plus the six needed by the last tap. All seven shifted
+// windows can then be gathered from registers. The padded row starts on a half2 boundary.
+static __device__ __forceinline__ void ace_load_seven_taps(
+        const half *input, half2 (&tile)[64][36], int k0, int ih, int spatial_tile) {
+#if defined(TURING_MMA_AVAILABLE)
+    constexpr int width = 2048, padded_width = width + 6;
+    const int lane = threadIdx.x;
+    for (int row = k0 / 7 + threadIdx.y; row <= (k0 + 63) / 7; row += 4) {
+        const int channel = row / 7, y = spatial_tile / width + row % 7;
+        const int base = (channel * ih + y) * padded_width + spatial_tile % width;
+        const auto *pixels = reinterpret_cast<const uint32_t *>(input + base);
+        const uint32_t pair = pixels[lane], halo = lane < 3 ? pixels[32 + lane] : 0;
+        uint32_t words[4] = {pair};
+#pragma unroll
+        for (int shift = 1; shift <= 3; ++shift)
+            words[shift] = __shfl_sync(0xffffffff, lane < shift ? halo : pair, (lane + shift) % 32);
+#pragma unroll
+        for (int tap = 0; tap < 7; ++tap) {
+            const int k = row * 7 + tap - k0;
+            if (unsigned(k) < 64) {
+                const uint32_t bits = tap % 2 ? __byte_perm(words[tap / 2], words[(tap + 1) / 2], 0x5432)
+                                               : words[tap / 2];
+                reinterpret_cast<uint32_t *>(tile[k])[lane] = bits;
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(input, tile, k0, ih, spatial_tile);
+#endif
+}
+
+template<int IW, int KW, int KH, int IC, int OC>
+static __global__ void ace_conv_mma(const half *__restrict__ input, const half *__restrict__ weights,
+                                    float *__restrict__ output, int ih, int oh) {
+#if defined(TURING_MMA_AVAILABLE)
+    using namespace ggml_cuda_mma;
+    constexpr int ow = IW - KW + 1, reduction = IC * KW * KH;
+    constexpr bool spectrum = OC == 2;
+    constexpr int rows = spectrum ? 16 : 64, fragments = spectrum ? 1 : 2;
+    static_assert(reduction % 64 == 0 && (OC % 64 == 0 || spectrum));
+    static_assert(!spectrum || (IW == 2054 && KW == 7 && KH == 7));
+    __shared__ __align__(16) half2 a[rows][36], b[64][36];
+    using operand = tile<16, 8, half2, get_input_data_layout()>;
+    tile<16, 16, float> sums[fragments][fragments];
+
+    const int lane = threadIdx.x, warp = threadIdx.y, tid = warp * 32 + lane;
+    const int positions = ow * oh;
+    int m0 = 0, n0 = blockIdx.x * 64;
+    if constexpr (!spectrum) {
+        // Visit all output-channel blocks for a short run of spatial tiles while
+        // their input patches are still in L2. The last group can be partial.
+        const int first = blockIdx.y * ace_spatial_group;
+        const int span = min(ace_spatial_group, (positions + 63) / 64 - first);
+        if (int(blockIdx.x) >= span * (OC / 64)) return;
+        m0 = int(blockIdx.x) / span * 64;
+        n0 = (first + int(blockIdx.x) % span) * 64;
+    }
+    const int pos = n0 + 2 * lane;
+    const int lo = min(pos, positions - 1), hi = min(pos + 1, positions - 1);
+    const int input_lo = lo / ow * IW + lo % ow, input_hi = hi / ow * IW + hi % ow;
+    const int wm = spectrum ? 0 : warp / 2 * 32, wn = spectrum ? warp * 16 : warp % 2 * 32;
+    for (int k0 = 0; k0 < reduction; k0 += 64) {
+        for (int i = tid; i < rows * 8; i += 128) {
+            const int row = i / 8, col = (i % 8) * 8;
+            const auto v = m0 + row < OC ? reinterpret_cast<const int4 *>(weights)[((m0 + row) * reduction + k0 + col) / 8]
+                                         : make_int4(0, 0, 0, 0);
+            *reinterpret_cast<int4 *>(&a[row][col / 2]) = v;
+        }
+        if constexpr (spectrum) {
+            ace_load_seven_taps(input, b, k0, ih, n0);
+        } else {
+            for (int k = warp; k < 64; k += 4) {
+                const int ix = k0 + k;
+                const int offset = (ix / (KW * KH) * ih + ix / KW % KH) * IW + ix % KW;
+                b[k][lane] = __halves2half2(pos < positions ? input[offset + input_lo] : __float2half(0),
+                                            pos + 1 < positions ? input[offset + input_hi] : __float2half(0));
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 64; k += 16) {
+            operand av[fragments], bv[fragments];
+#pragma unroll
+            for (int i = 0; i < fragments; ++i) {
+                load_ldmatrix(av[i], &a[wm + 16 * i][k / 2], 36);
+                load_ldmatrix_trans(bv[i], &b[k][(wn + 16 * i) / 2], 36);
+            }
+#pragma unroll
+            for (int i = 0; i < fragments; ++i)
+#pragma unroll
+                for (int j = 0; j < fragments; ++j)
+                    mma(sums[i][j], av[i], bv[j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < fragments; ++i)
+#pragma unroll
+        for (int j = 0; j < fragments; ++j) {
+            const auto &acc = sums[i][j];
+#pragma unroll
+            for (int l = 0; l < acc.ne; ++l) {
+                const int co = m0 + wm + 16 * i + acc.get_i(l), x = n0 + wn + 16 * j + acc.get_j(l);
+                if (co < OC && x < positions) output[co * positions + x] = acc.x[l];
+            }
+        }
+#else
+    GGML_UNUSED_VARS(input, weights, output, ih, oh);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template<int IW, int KW, int KH, int IC, int OC>
+static bool ace_try_conv_shape(const conv_params &p, const half *input, const half *weights, float *output,
+                               cudaStream_t stream) {
+    if (p.IW != IW || p.KW != KW || p.KH != KH || p.IC != IC || p.OC != OC) return false;
+    const int tiles = int((p.OW * p.OH + 63) / 64);
+    const dim3 grid = OC == 2 ? dim3(tiles) : dim3((OC / 64) * ace_spatial_group,
+                                                  (tiles + ace_spatial_group - 1) / ace_spatial_group);
+    ace_conv_mma<IW, KW, KH, IC, OC><<<grid, dim3(32, 4), 0, stream>>>(input, weights, output, int(p.IH), int(p.OH));
+    return true;
+}
+
+static bool ace_decoder_conv(const conv_params &p, const half *input, const half *weights, float *out,
+                             cudaStream_t st) {
+    if (p.B != 1 || p.ST_X != 1 || p.ST_Y != 1 || p.DL_X != 1 || p.DL_Y != 1 ||
+        p.OW != p.IW - p.KW + 1 || p.OH != p.IH - p.KH + 1 || uintptr_t(weights) % 16 != 0) return false;
+    // These are the fixed frequency widths and channel counts in decoder.gguf.
+    // Time varies with the chunk and is supplied at launch.
+    return ace_try_conv_shape<2054, 7, 7, 128, 2>(p, input, weights, out, st)
+        || ace_try_conv_shape<514, 2, 3, 256, 512>(p, input, weights, out, st)
+        || ace_try_conv_shape<1026, 2, 3, 128, 256>(p, input, weights, out, st)
+        || ace_try_conv_shape<130, 2, 3, 256, 1024>(p, input, weights, out, st)
+        || ace_try_conv_shape<66, 2, 3, 512, 1024>(p, input, weights, out, st)
+        || ace_try_conv_shape<34, 2, 3, 512, 1024>(p, input, weights, out, st)
+        || ace_try_conv_shape<1026, 3, 3, 256, 128>(p, input, weights, out, st)
+        || ace_try_conv_shape<514, 3, 3, 256, 256>(p, input, weights, out, st)
+        || ace_try_conv_shape<130, 3, 3, 512, 256>(p, input, weights, out, st)
+        || ace_try_conv_shape<66, 3, 3, 512, 512>(p, input, weights, out, st)
+        || ace_try_conv_shape<34, 3, 3, 512, 512>(p, input, weights, out, st);
+}

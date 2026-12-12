@@ -1,0 +1,7 @@
+/.runtime/
+/target/
+.DS_Store
+/dist/*
+!/dist/licenses/
+/output/
+*.wav

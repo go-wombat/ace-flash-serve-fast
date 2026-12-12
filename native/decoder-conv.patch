@@ -1,0 +1,41 @@
+--- a/conv2d.cu
++++ b/conv2d.cu
+@@ -1,6 +1,6 @@
+-#include "conv2d.cuh"
+-#include "convert.cuh"
+-#include "mma.cuh"
++#include "ggml-cuda/conv2d.cuh"
++#include "ggml-cuda/convert.cuh"
++#include "ggml-cuda/mma.cuh"
+ 
+ struct conv_params {
+     const int64_t IW, IH;
+@@ -13,6 +13,8 @@
+     const int64_t B;
+     const int64_t TOTAL;
+ };
++
++#include "ace-conv.cuh"
+ 
+ struct kernel_bounds {
+     int64_t y_min, y_max;
+@@ -409,6 +411,9 @@
+         // Match im2col's F16 input precision, but expand patches only in shared memory and accumulate in F32.
+         if (PD_X == 0 && PD_Y == 0) {
+             ggml_get_to_fp16_cuda(input->type)(X_D, x_half.get(), padded_total, st);
++        } else if (device.cc == GGML_CUDA_CC_BLACKWELL && pw >= 64 && B * IC <= 65535 && ph <= 65535) {
++            const dim3 pad_grid((pw + 255) / 256, ph, IC * B);
++            ace_pad_rows<<<pad_grid, 256, 0, st>>>(X_D, x_half.get(), int(IW), int(IH), pw, ph, PD_X, PD_Y);
+         } else {
+             conv2d_pad_f16<<<(padded_total + 255) / 256, 256, 0, st>>>(X_D, x_half.get(), int(IW), int(IH), pw, ph,
+                                                                        PD_X, PD_Y, padded_total);
+@@ -439,6 +444,9 @@
+         const int     split_k = int(std::min({ int64_t(32), int64_t(65535) / B, (IC * KW * KH + 63) / 64,
+                                                std::max(int64_t(1), (target + blocks - 1) / blocks) }));
+ 
++        if (device.cc == GGML_CUDA_CC_BLACKWELL && use_mma && split_k == 1 &&
++            ace_decoder_conv(padded_params, x_half.get(), K_H, Y_D, st)) return;
++
+         ggml_cuda_pool_alloc<float> partial(ctx.pool());
+         float *                     result = split_k == 1 ? Y_D : partial.alloc(total * split_k);
+         const dim3                  block(device.warp_size, 4);

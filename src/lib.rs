@@ -1,0 +1,228 @@
+//! Local generation with a resident looped target and a resident audio graph.
+mod audio;
+mod lm;
+mod prompt;
+mod solver;
+mod spectrum;
+mod target;
+
+use anyhow::{Context, Result, ensure};
+use audio::{Audio, CONTEXT, DIM, SAMPLES, WINDOW};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+pub struct Engine {
+    lm: lm::Lm,
+    audio: Audio,
+    max_seconds: u32,
+    usable: bool,
+}
+
+pub struct Song<'a> {
+    pub prompt: &'a str,
+    pub lyrics: &'a str,
+    pub seconds: u32,
+    pub seed: u64,
+    pub language: Option<&'a str>,
+    pub steps: usize,
+}
+
+#[derive(Debug)]
+pub struct Stats {
+    pub frames: usize,
+    pub elapsed: Duration,
+    pub first_pcm: Duration,
+    pub planning: Duration,
+    pub conditioning: Duration,
+    pub music: Duration,
+    pub dit: Duration,
+    pub decoder: Duration,
+}
+
+impl Engine {
+    pub fn open(runtime: &Path, max_seconds: u32, loop_depth: u8) -> Result<Self> {
+        ensure!(
+            (1..=600).contains(&max_seconds),
+            "maximum duration must be 1..600 seconds"
+        );
+        // Leave space for Unicode prompts and the model's planning tokens.
+        let context = (25 * max_seconds as usize + 8192)
+            .next_multiple_of(256)
+            .min(24576);
+        let lm = lm::Lm::open(runtime, loop_depth, context)?;
+        Ok(Self {
+            lm,
+            audio: Audio::open(&runtime.join("gguf"))?,
+            max_seconds,
+            usable: true,
+        })
+    }
+
+    /// The callback receives committed, interleaved stereo PCM at 48 kHz, in order.
+    pub fn generate(
+        &mut self,
+        song: Song<'_>,
+        mut output: impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<Stats> {
+        ensure!(self.usable, "reopen engine after an interrupted generation");
+        ensure!(!song.prompt.trim().is_empty(), "empty music prompt");
+        ensure!(
+            (1..=self.max_seconds).contains(&song.seconds),
+            "invalid duration for this engine"
+        );
+        ensure!((1..=64).contains(&song.steps), "solver steps must be 1..64");
+        let start = Instant::now();
+        let chat = prompt::chat(song.prompt, song.lyrics);
+        let chat_ids = self.lm.encode(&chat)?;
+        let mut plan = None;
+        let mut last_error = None;
+        for i in 0..5 {
+            match self
+                .lm
+                .plan(&chat_ids, song.seed.wrapping_add(i * 1_000_003))
+                .and_then(|p| {
+                    prompt::Plan::from_generated(
+                        &chat,
+                        &p,
+                        song.prompt,
+                        song.lyrics,
+                        song.seconds,
+                        song.language,
+                    )
+                }) {
+                Ok(p) => {
+                    plan = Some(p);
+                    break;
+                }
+                Err(e) => last_error = Some(e),
+            }
+        }
+        let plan = plan
+            .ok_or_else(|| last_error.unwrap())
+            .context("music planning failed")?;
+        let planning = start.elapsed();
+        let condition_start = Instant::now();
+        let prefix = self.lm.encode(&plan.music_prefix)?;
+        let mut caption = self.lm.encode(&plan.prompt)?;
+        let mut lyric = self.lm.encode(&plan.lyric)?;
+        caption.truncate(512);
+        lyric.truncate(2048);
+        self.audio.condition(caption, lyric)?;
+        let conditioning = condition_start.elapsed();
+        let mut timeline = Timeline::default();
+        let mut ids = Vec::with_capacity(WINDOW);
+        let mut first = None;
+        let mut dit = Duration::ZERO;
+        let mut decoder = Duration::ZERO;
+        let mut emit = |pcm: &[f32]| {
+            if !pcm.is_empty() {
+                first.get_or_insert_with(|| start.elapsed());
+                output(pcm)?;
+            }
+            Ok(())
+        };
+        let mut render = |ids: &[i32], timeline: &mut Timeline, final_window: bool| -> Result<()> {
+            let time = Instant::now();
+            let latents = self
+                .audio
+                .denoise(ids, &timeline.reference, song.seed, song.steps)?;
+            dit += time.elapsed();
+            let time = Instant::now();
+            timeline.decode(&mut self.audio, &latents, final_window, &mut emit)?;
+            decoder += time.elapsed();
+            Ok(())
+        };
+        let budget = song.seconds as usize * 25;
+        let mut received = 0;
+        // An interrupted generation may leave the recurrent state ahead of the published audio.
+        self.usable = false;
+        let music_start = Instant::now();
+        let frames = self
+            .lm
+            .music(&prefix, budget, song.seed.wrapping_add(1), |token| {
+                ids.push(token);
+                received += 1;
+                if ids.len() == WINDOW {
+                    render(&ids, &mut timeline, received == budget)?;
+                    ids.drain(..WINDOW - CONTEXT);
+                }
+                Ok(())
+            })?;
+        ensure!(frames >= 2, "model ended before it generated enough music");
+        if ids.len() > timeline.reference.len() / DIM {
+            render(&ids, &mut timeline, true)?;
+        } else {
+            emit(&timeline.tail)?;
+        }
+        let music = music_start.elapsed().saturating_sub(dit + decoder);
+        self.usable = true;
+        Ok(Stats {
+            frames,
+            elapsed: start.elapsed(),
+            first_pcm: first.context("no PCM produced")?,
+            planning,
+            conditioning,
+            music,
+            dit,
+            decoder,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Timeline {
+    decoder_overlap: audio::DecoderOverlap,
+    reference: Vec<f32>,
+    tail: Vec<f32>,
+}
+
+impl Timeline {
+    fn decode(
+        &mut self,
+        audio: &mut Audio,
+        latent: &[f32],
+        final_window: bool,
+        emit: &mut impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<()> {
+        let frames = latent.len() / DIM;
+        let stable = if final_window {
+            frames
+        } else {
+            frames - CONTEXT
+        } * SAMPLES
+            * 2;
+        let previous = std::mem::take(&mut self.tail);
+        let mut position = 0;
+        let mut blended = Vec::new();
+        audio.decode(latent, &mut self.decoder_overlap, final_window, |piece| {
+            let count = previous.len().saturating_sub(position).min(piece.len());
+            let pcm = if count > 0 {
+                blended.clear();
+                blended.extend_from_slice(piece);
+                let last_pair = (previous.len() / 2 - 1).max(1) as f32;
+                for (i, s) in blended[..count].iter_mut().enumerate() {
+                    let j = position + i;
+                    let w = (j / 2) as f32 / last_pair;
+                    *s = previous[j] * (1. - w) + *s * w;
+                }
+                blended.as_slice()
+            } else {
+                piece
+            };
+            let ready = stable.saturating_sub(position).min(pcm.len());
+            emit(&pcm[..ready])?;
+            self.tail.extend_from_slice(&pcm[ready..]);
+            position += pcm.len();
+            Ok(())
+        })?;
+        ensure!(
+            position == frames * SAMPLES * 2,
+            "decoder produced wrong number of samples"
+        );
+        self.reference.clear();
+        // Keep overlap even for a full final window so the caller recognizes it as rendered.
+        self.reference
+            .extend_from_slice(&latent[frames.saturating_sub(CONTEXT) * DIM..]);
+        Ok(())
+    }
+}

@@ -1,0 +1,170 @@
+// Fixed-shape boundary to ACE's ggml graphs. Rust owns scheduling and all
+// output buffers.
+#include "audio-decoder.h"
+#include "dit-generate.h"
+#ifdef ACE_REQUIRE_CUDA
+#include <cuda_runtime_api.h>
+#endif
+#include <algorithm>
+#include <memory>
+
+struct Audio {
+  Dit dit{};
+  DitCondition condition{};
+  AudioDecoder codec{};
+};
+
+#ifdef ACE_REQUIRE_CUDA
+extern "C" void ace_cuda_blocking_wait() {
+  unsigned flags = 0;
+  auto status = cudaGetDeviceFlags(&flags);
+  if (status == cudaSuccess && (flags & cudaDeviceScheduleMask) == cudaDeviceScheduleAuto)
+    status = cudaSetDeviceFlags(flags | cudaDeviceScheduleBlockingSync);
+  if (status != cudaSuccess)
+    fprintf(stderr, "Could not configure CUDA wait policy: %s\n", cudaGetErrorString(status));
+}
+#endif
+
+// The GGUF stays mapped for sparse embedding rows and future batch jobs. Once a
+// tower has been copied to CUDA, Linux can drop its clean pages from this process.
+static void release_host_pages(const GGUFModel &file) {
+#if defined(ACE_REQUIRE_CUDA) && defined(__linux__)
+  (void)madvise(file.mapping, file.file_size, MADV_DONTNEED);
+#else
+  (void)file;
+#endif
+}
+
+extern "C" Audio *ace_open(const char *dit_path, const char *decoder_path,
+                           const char *refiner) {
+  auto a = std::make_unique<Audio>();
+  dit_load(&a->dit, dit_path, refiner);
+  release_host_pages(a->dit.file);
+  audio_decoder_load(&a->codec, decoder_path);
+  auto &c = a->codec;
+  if (c.chunk != 128 || c.overlap != 32 || c.samples_per_latent != 1920 ||
+      c.latent_channels != 128 || c.istft.fft_size != 4096 ||
+      c.istft.hop != 480) {
+    dit_free(&a->dit);
+    audio_decoder_free(&c);
+    return nullptr;
+  }
+  return a.release();
+}
+extern "C" void ace_close(Audio *a) {
+  audio_decoder_free(&a->codec);
+  dit_free(&a->dit);
+  delete a;
+}
+#ifdef ACE_REQUIRE_CUDA
+// The text encoders, DiT and decoder run sequentially. Release the previous
+// stage's activation buffers before the next stage needs its workspace.
+static void release_render_graph(ggml_context *&ctx, ggml_backend_sched_t &sched,
+                                 BackendPair &backends, int nodes) {
+  if (ctx) {
+    ggml_backend_sched_free(sched);
+    ggml_free(ctx);
+    ctx = nullptr;
+    sched = backend_sched_new(backends, nodes);
+  }
+}
+
+static void release_decoder(AudioDecoder &codec) {
+  release_render_graph(codec.graph_ctx, codec.sched, codec.backends, 4096);
+  codec.graph_frames = 0;
+}
+
+static void release_backbone(Dit &dit) {
+  release_render_graph(dit.graph_ctx, dit.sched, dit.backends, 8192);
+  dit.graph_audio = -1;
+}
+
+static bool encode_transient(Dit &m, DitTower &tower, const char *name,
+                             const ggml_fp16_t *table, const int32_t *ids,
+                             int count, std::vector<float> &result) {
+  WeightCtx weights{};
+  wctx_init(&weights, gguf_get_n_tensors(m.file.gguf));
+  dit_load_tower(&m, &tower, name, &weights);
+  const bool loaded = wctx_alloc(&weights, m.backends.backend);
+  if (loaded) {
+    result = dit_encode_text(&m, tower, table, ids, count);
+  }
+  // The backbone uses the hidden width and the encoded rows, never the text weights.
+  tower.layers.clear();
+  tower.norm = nullptr;
+  wctx_free(&weights);
+  release_host_pages(m.file);
+  return loaded;
+}
+#endif
+
+extern "C" bool ace_condition(Audio *a, const int32_t *p, int pn,
+                              const int32_t *l, int ln) {
+  auto &m = a->dit;
+#ifdef ACE_REQUIRE_CUDA
+  release_decoder(a->codec);
+  release_backbone(m);
+  // Zero-length input reuses the rows from the last successful condition.
+  // Commit both changes only after every requested tower has succeeded.
+  std::vector<float> prompt, lyric;
+  if (pn && !encode_transient(m, m.prompt, "prompt", m.prompt_embed, p, pn, prompt))
+    return false;
+  if (ln && !encode_transient(m, m.lyric, "lyric", m.lyric_embed, l, ln, lyric))
+    return false;
+  if (pn)
+    a->condition.prompt = std::move(prompt);
+  if (ln)
+    a->condition.lyric = std::move(lyric);
+#else
+  if (pn)
+    a->condition.prompt = dit_encode_text(&m, m.prompt, m.prompt_embed, p, pn);
+  if (ln)
+    a->condition.lyric = dit_encode_text(&m, m.lyric, m.lyric_embed, l, ln);
+#endif
+  return true;
+}
+#ifdef ACE_REQUIRE_CUDA
+extern "C" void ace_decoder_window_done(Audio *a) {
+  release_decoder(a->codec);
+}
+#endif
+extern "C" float ace_window(Audio *a, const int32_t *ids, int n, uint64_t seed,
+                            float *noise) {
+  auto &c = a->condition;
+  auto &m = a->dit;
+  c.frames = n;
+  c.codes.assign(ids, ids + n);
+  c.mask.assign(n, 1);
+  c.marks.resize(n);
+  c.source.resize(size_t(n) * 128);
+  for (int i = 0; i < n; ++i) {
+    c.marks[i] = i % 5 == 0 ? std::min(i / 5 + 1, m.time_marks - 1) : 0;
+    std::copy_n(m.silence + size_t(i % m.silence_rows) * 128, 128,
+                c.source.data() + size_t(i) * 128);
+  }
+  auto seeded = dit_seeded_noise(768, seed);
+  std::copy_n(seeded.data(), size_t(n) * 128, noise);
+  return m.shift;
+}
+extern "C" void ace_velocity(Audio *a, const float *x, float t, float *v) {
+  dit_velocity(&a->dit, a->condition, x, t, v);
+}
+extern "C" bool ace_spectrum(Audio *a, const float *latent, int frames,
+                             float *left, float *right, size_t count) {
+#ifdef ACE_REQUIRE_CUDA
+  release_backbone(a->dit);
+#endif
+  auto &m = a->codec;
+  if (m.graph_frames != frames)
+    audio_decoder_build(&m, frames);
+  if (ggml_nelements(m.left) != int64_t(count) ||
+      ggml_nelements(m.right) != int64_t(count))
+    return false;
+  ggml_backend_tensor_set(m.input, latent, 0,
+                          size_t(frames) * 128 * sizeof(float));
+  if (ggml_backend_sched_graph_compute(m.sched, m.graph) != GGML_STATUS_SUCCESS)
+    return false;
+  ggml_backend_tensor_get(m.left, left, 0, count * sizeof(float));
+  ggml_backend_tensor_get(m.right, right, 0, count * sizeof(float));
+  return true;
+}

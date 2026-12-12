@@ -1,0 +1,30 @@
+--- a/fusion.cu
++++ b/fusion.cu
+@@ -13,6 +13,7 @@
+ #include "norm.cuh"
+ #include "rope.cuh"
+ #include "snake.cuh"
++#include "ace-snake.cuh"
+ #include "softcap.cuh"
+ #include "ssm-conv.cuh"
+ #include "ssm-scan.cuh"
+@@ -2184,6 +2185,19 @@
+         // kernel reads x[idx] and a[c] / inv_b[c] linearly, so every operand is contiguous
+         const bool contig_ok = ggml_is_contiguous(x) && ggml_is_contiguous(add) &&
+                                ggml_is_contiguous(a) && ggml_is_contiguous(inv_b);
++
++        // ACE broadcasts the coefficients along the contiguous frequency axis.
++        // Match the exact dataflow as well as the operation sequence.
++        if (types_ok && x->type == GGML_TYPE_F32 && contig_ok && x_in_add == x &&
++            sin1->src[0] == mul0 && sqr->src[0] == sin1 && (mul1->src[0] == sqr || mul1->src[1] == sqr) &&
++            (add->src[0] == mul1 || add->src[1] == mul1) && ggml_are_same_shape(x, add) &&
++            ggml_is_vector(a) && a->ne[0] == x->ne[0] && ggml_are_same_shape(a, inv_b) &&
++            ggml_nelements(x) > 0 && ggml_nelements(x) <= INT_MAX &&
++            a->buffer && inv_b->buffer && ggml_backend_buffer_get_usage(a->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
++            ggml_backend_buffer_get_usage(inv_b->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
++            ace_launch_snake(*cuda_ctx, x, a, inv_b, add);
++            return 4;
++        }
+ 
+         if (types_ok && shape_ok && dim_ok && contig_ok && x_in_add == x) {
+             ggml_cuda_op_snake_fused(*cuda_ctx, x, a, inv_b, add);

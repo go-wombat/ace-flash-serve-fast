@@ -1,0 +1,30 @@
+--- a/ggml-cuda.cu
++++ b/ggml-cuda.cu
+@@ -29,6 +29,7 @@
+ #include "ggml-cuda/fattn.cuh"
+ #include "ggml-cuda/fp8.cuh"
+ #include "ggml-cuda/fusion.cuh"
++#include "ace-decoder-residual.cuh"
+ #include "ggml-cuda/fwht.cuh"
+ #include "ggml-cuda/getrows.cuh"
+ #include "ggml-cuda/im2col.cuh"
+@@ -2473,6 +2474,10 @@
+ 
+ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+     switch (dst->op) {
++        case GGML_OP_CUSTOM:
++            if (!ace_is_decoder_residual(dst)) return false;
++            ace_dispatch_residual(ctx, dst);
++            break;
+         case GGML_OP_ARGMAX:
+             ggml_cuda_argmax(ctx, dst);
+             break;
+@@ -4053,6 +4058,8 @@
+     }
+ 
+     switch (op->op) {
++        case GGML_OP_CUSTOM:
++            return ace_is_decoder_residual(op);
+         case GGML_OP_UNARY:
+             switch (ggml_get_unary_op(op)) {
+                 case GGML_UNARY_OP_ABS:

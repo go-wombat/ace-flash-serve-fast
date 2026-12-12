@@ -1,0 +1,11 @@
+--- a/gguf-weights.h
++++ b/gguf-weights.h
+@@ -196,7 +196,7 @@
+     const void * data   = gf.mapping + gf.data_offset + offset;
+     size_t       nbytes = ggml_nbytes(src);
+ 
+-    wctx->pending.push_back({ tensor, data, nbytes, 0 });
++    wctx->pending.push_back({ tensor, data, nbytes, 0, true });
+     return tensor;
+ }
+ 

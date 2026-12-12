@@ -1,0 +1,41 @@
+--- a/dit.h
++++ b/dit.h
+@@ -96,7 +96,7 @@
+     return tensor;
+ }
+ 
+-static void dit_load_tower(Dit * m, DitTower * t, const std::string & name) {
++static void dit_load_tower(Dit * m, DitTower * t, const std::string & name, WeightCtx * weights) {
+     auto u32 = [&](const char * key) {
+         return (int) gf_get_u32(m->file, ("dit." + name + "." + key).c_str());
+     };
+@@ -115,7 +115,7 @@
+     t->eps         = f32("rms_norm_eps");
+     t->layers.resize(u32("num_hidden_layers"));
+     auto load = [&](const std::string & key) {
+-        return gf_load_tensor(&m->weights, m->file, key);
++        return gf_load_tensor(weights, m->file, key);
+     };
+     for (size_t i = 0; i < t->layers.size(); i++) {
+         DitLayer &  l = t->layers[i];
+@@ -142,7 +142,7 @@
+         l.gate        = load(p + "mlp.gate");
+         l.up          = load(p + "mlp.up");
+         l.down        = load(p + "mlp.down");
+-        l.q           = gf_try_load_tensor(&m->weights, m->file, p + "attn.q");
++        l.q           = gf_try_load_tensor(weights, m->file, p + "attn.q");
+         if (l.q) {
+             l.k      = load(p + "attn.k");
+             l.v      = load(p + "attn.v");
+@@ -185,9 +185,8 @@
+     m->backends = backend_init("DiT");
+     m->sched    = backend_sched_new(m->backends, 8192);
+     wctx_init(&m->weights, 1400);
+-    dit_load_tower(m, &m->backbone, "backbone");
+-    dit_load_tower(m, &m->prompt, "prompt");
+-    dit_load_tower(m, &m->lyric, "lyric");
++    dit_load_tower(m, &m->backbone, "backbone", &m->weights);
++    // The bridge loads each text tower into a temporary buffer during conditioning.
+     auto load = [&](const char * key) {
+         return gf_load_tensor(&m->weights, m->file, key);
+     };
