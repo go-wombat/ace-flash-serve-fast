@@ -1,6 +1,13 @@
 #pragma once
 #include "common.cuh"
 
+static __device__ __forceinline__ float ace_snake(float value, float alpha, float inv_beta) {
+    const float wave = sinf(__fmul_rn(value, alpha));
+    // Preserve the five original FP32 operations, including the rounding before the add.
+    const float offset = __fmul_rn(__fmul_rn(wave, wave), inv_beta);
+    return __fadd_rn(value, offset);
+}
+
 // A coefficient per element of the innermost axis, repeated across all frames and channels.
 static __global__ void ace_snake_f32(const float *x, const float *alpha, const float *inv_beta,
                                      float *dst, uint32_t count, uint3 width) {
@@ -9,11 +16,7 @@ static __global__ void ace_snake_f32(const float *x, const float *alpha, const f
         return;
     }
     const uint32_t k = fastmodulo(i, width);
-    const float value = x[i];
-    const float wave = sinf(__fmul_rn(value, alpha[k]));
-    // Preserve the five original FP32 operations, including the rounding before the add.
-    const float offset = __fmul_rn(__fmul_rn(wave, wave), inv_beta[k]);
-    dst[i] = __fadd_rn(value, offset);
+    dst[i] = ace_snake(x[i], alpha[k], inv_beta[k]);
 }
 
 static void ace_launch_snake(ggml_backend_cuda_context &ctx, const ggml_tensor *x,

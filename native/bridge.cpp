@@ -9,6 +9,20 @@
 #include <algorithm>
 #include <memory>
 
+#ifdef ACE_REQUIRE_CUDA
+bool ace_decoder_fusion_available() {
+  int id, major, minor;
+  return cudaGetDevice(&id) == cudaSuccess &&
+         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, id) == cudaSuccess &&
+         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, id) == cudaSuccess &&
+         major == 12 && minor == 0;
+}
+
+void ace_snake_conv(ggml_tensor *, int, int, void *) {
+  GGML_ABORT("Fused decoder convolution requires CUDA");
+}
+#endif
+
 struct Audio {
   Dit dit{};
   DitCondition condition{};

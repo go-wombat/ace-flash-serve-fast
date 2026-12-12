@@ -48,6 +48,12 @@ static bool ace_is_decoder_residual(const ggml_tensor *op) {
     return params.fun == ace_decoder_residual_cpu;
 }
 
+static bool ace_is_snake_conv(const ggml_tensor *op) {
+    ggml_custom_op_params params;
+    std::memcpy(&params, op->op_params, sizeof(params));
+    return params.fun == ace_snake_conv;
+}
+
 template<int SF, int ST>
 static __global__ void ace_decoder_residual(const float *conv, const float *skip, const float *bias,
                                            float *out, AceResidualShape s, uint3 freq_divisor) {

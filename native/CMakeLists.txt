@@ -59,7 +59,7 @@ if(GGML_CUDA)
         list(REMOVE_AT cuda_sources ${source_index})
         list(APPEND cuda_sources "${overlay}/${name}")
     endforeach()
-    foreach(name IN ITEMS fusion.cu ggml-cuda.cu mmvq.cu)
+    foreach(name IN ITEMS fusion.cu ggml-cuda.cu conv2d.cu mmvq.cu)
         set_property(SOURCE "${overlay}/${name}" TARGET_DIRECTORY ggml-cuda
                      PROPERTY INCLUDE_DIRECTORIES "${cuda_dir};${CMAKE_CURRENT_SOURCE_DIR}")
     endforeach()

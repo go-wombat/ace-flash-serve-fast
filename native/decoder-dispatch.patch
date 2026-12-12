@@ -10,25 +10,26 @@
  #include "ggml-cuda/fwht.cuh"
  #include "ggml-cuda/getrows.cuh"
  #include "ggml-cuda/im2col.cuh"
-@@ -2473,6 +2476,12 @@
- 
+@@ -2473,6 +2476,13 @@
+
  static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
      switch (dst->op) {
 +        case GGML_OP_CUSTOM:
 +            if (ace_qwen::supports(dst)) ace_qwen::dispatch(ctx, dst);
 +            else if (ace_is_dit_conv(dst)) ace_dispatch_dit_conv(ctx, dst);
++            else if (ace_is_snake_conv(dst)) ggml_cuda_op_conv2d(ctx, dst);
 +            else if (ace_is_decoder_residual(dst)) ace_dispatch_residual(ctx, dst);
 +            else return false;
 +            break;
          case GGML_OP_ARGMAX:
              ggml_cuda_argmax(ctx, dst);
              break;
-@@ -4053,6 +4062,8 @@
+@@ -4053,6 +4063,8 @@
      }
- 
+
      switch (op->op) {
 +        case GGML_OP_CUSTOM:
-+            return ace_qwen::supports(op) || ace_is_decoder_residual(op) || ace_is_dit_conv(op);
++            return ace_qwen::supports(op) || ace_is_decoder_residual(op) || ace_is_dit_conv(op) || ace_is_snake_conv(op);
          case GGML_OP_UNARY:
              switch (ggml_get_unary_op(op)) {
                  case GGML_UNARY_OP_ABS:

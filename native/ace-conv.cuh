@@ -1,7 +1,25 @@
 #pragma once
+#include "ace-snake.cuh"
 
 // Included by the pinned ggml CUDA convolution backend, after conv_params and mma.cuh.
 static constexpr int ace_spatial_group = 64;
+
+// Each block owns a row segment, including its one-pixel outer border.
+// Round once to FP16 at the same point as the ordinary convolution input.
+static __global__ void ace_snake_pad(const float *input, const float *alpha, const float *inv_beta,
+                                     const float *bias, half *output, int width, int height) {
+    const int f = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y, c = blockIdx.z;
+    if (f >= width) return;
+    half *row = output + (c * (height + 2) + t) * (width + 2);
+    if (f == 0) row[0] = row[width + 1] = __float2half(0.f);
+    float v = 0.f;
+    if (t > 0 && t <= height) {
+        v = input[(c * height + t - 1) * width + f];
+        if (bias) v = __fadd_rn(v, bias[c]);
+        v = ace_snake(v, alpha[f], inv_beta[f]);
+    }
+    row[f + 1] = __float2half(v);
+}
 
 // Each block stages one input patch for all its output channels. Dense filters
 // share the patch across up to 256 channels; the spectrum filter has only two.

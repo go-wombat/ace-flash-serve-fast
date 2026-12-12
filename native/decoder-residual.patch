@@ -30,19 +30,30 @@
          exit(1);
      }
      gf_close(&gf);
-@@ -173,15 +175,26 @@
+@@ -173,15 +175,40 @@
      const int64_t        frequency = x->ne[0] * b.stride_freq, time = x->ne[1] * b.stride_time;
      // Shortcut: the 1x1 projection, then nearest upsampling (the two commute).
      struct ggml_tensor * shortcut = audio_decoder_conv(ctx, b.shortcut_w, x, 0);
--    if (b.stride_freq > 1 || b.stride_time > 1) {
--        shortcut = ggml_interpolate(ctx, shortcut, frequency, time, shortcut->ne[2], 1, GGML_SCALE_MODE_NEAREST);
--    }
-     struct ggml_tensor * h = audio_decoder_snake(ctx, x, b.alpha, b.inverse_beta);
-     h                      = audio_decoder_bias(ctx, audio_decoder_conv(ctx, b.conv1_w, h, 1), b.conv1_b);
-     h                      = audio_decoder_snake(ctx, h, b.alpha, b.inverse_beta);
-     // Upsampling: on a strided axis the kernel has 2 taps and the output one extra position.
-     // After the interleave, output position u is at u + stride / 2 (see the converter).
-     h                      = audio_decoder_conv(ctx, b.upsample_w, h, 1);
++    // Produce the padded half-precision convolution input straight from the
++    // activation. Only the second convolution has a channel bias before Snake.
++    auto activated_conv = [&](ggml_tensor * input, ggml_tensor * kernel, ggml_tensor * bias) {
++        const auto w = input->ne[0], t = input->ne[1], c = input->ne[2];
++        if (w >= 32 && t <= 65533 && c <= 65535 && (w + 2) * (t + 2) * c < INT32_MAX - 256 &&
++            input->type == GGML_TYPE_F32 && ggml_is_contiguous(input) && ggml_is_contiguous(kernel) &&
++            b.alpha->type == GGML_TYPE_F32 && b.inverse_beta->type == GGML_TYPE_F32 &&
++            ggml_is_contiguous(b.alpha) && ggml_is_contiguous(b.inverse_beta) &&
++            ggml_nelements(b.alpha) == w && ggml_nelements(b.inverse_beta) == w &&
++            (!bias || (bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) && ggml_nelements(bias) == c)) &&
++            ace_decoder_fusion_available()) {
++            ggml_tensor * args[] = {kernel, input, b.alpha, b.inverse_beta, bias};
++            return ggml_custom_4d(ctx, GGML_TYPE_F32, w + 3 - kernel->ne[0], t + 3 - kernel->ne[1],
++                                  kernel->ne[3], 1, args, bias ? 5 : 4, ace_snake_conv, 1, nullptr);
++        }
++        if (bias) input = audio_decoder_bias(ctx, input, bias);
++        return audio_decoder_conv(ctx, kernel, audio_decoder_snake(ctx, input, b.alpha, b.inverse_beta), 1);
++    };
++    auto * h = activated_conv(x, b.conv1_w, nullptr);
++    h = activated_conv(h, b.upsample_w, b.conv1_b);
 +    const int sf = b.stride_freq, st = b.stride_time;
 +    if (((sf == 2 && (st == 1 || st == 2)) || (sf == 4 && st == 1)) &&
 +        h->type == GGML_TYPE_F32 && shortcut->type == GGML_TYPE_F32 && b.bias->type == GGML_TYPE_F32 &&
@@ -54,9 +65,15 @@
 +        return ggml_custom_4d(ctx, GGML_TYPE_F32, frequency, time, shortcut->ne[2], 1,
 +                              inputs, 3, ace_decoder_residual_cpu, GGML_N_TASKS_MAX, nullptr);
 +    }
-+    if (b.stride_freq > 1 || b.stride_time > 1) {
-+        shortcut = ggml_interpolate(ctx, shortcut, frequency, time, shortcut->ne[2], 1, GGML_SCALE_MODE_NEAREST);
-+    }
+     if (b.stride_freq > 1 || b.stride_time > 1) {
+         shortcut = ggml_interpolate(ctx, shortcut, frequency, time, shortcut->ne[2], 1, GGML_SCALE_MODE_NEAREST);
+     }
+-    struct ggml_tensor * h = audio_decoder_snake(ctx, x, b.alpha, b.inverse_beta);
+-    h                      = audio_decoder_bias(ctx, audio_decoder_conv(ctx, b.conv1_w, h, 1), b.conv1_b);
+-    h                      = audio_decoder_snake(ctx, h, b.alpha, b.inverse_beta);
+-    // Upsampling: on a strided axis the kernel has 2 taps and the output one extra position.
+-    // After the interleave, output position u is at u + stride / 2 (see the converter).
+-    h                      = audio_decoder_conv(ctx, b.upsample_w, h, 1);
      h                      = audio_decoder_depth_to_space(ctx, h, b.stride_time, b.stride_freq);
      if (b.stride_freq > 1 || b.stride_time > 1) {
          const size_t offset = (b.stride_freq > 1 ? b.stride_freq / 2 : 0) * h->nb[0] +
