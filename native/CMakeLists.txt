@@ -35,6 +35,7 @@ if(GGML_CUDA)
     patched_copy("${ACE_DIR}/src/cpp/src/gguf-weights.h" mapped-source)
     configure_file("${CMAKE_CURRENT_SOURCE_DIR}/ace-decoder-residual.h" "${overlay}/ace-decoder-residual.h" COPYONLY)
     patched_copy("${ACE_DIR}/src/cpp/src/audio-decoder.h" decoder-residual)
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/ace-dit-conv.h" "${overlay}/ace-dit-conv.h" COPYONLY)
     patched_copy("${ACE_DIR}/src/cpp/src/dit.h" transient-encoders)
     configure_file("${ACE_DIR}/src/cpp/src/dit-generate.h" "${overlay}/dit-generate.h" COPYONLY)
     # Existing dependency scans can still point at the original headers on an incremental build.

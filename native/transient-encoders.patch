@@ -1,6 +1,14 @@
 --- a/dit.h
 +++ b/dit.h
-@@ -96,7 +96,7 @@
+@@ -14,6 +14,7 @@
+ // Transformers' Qwen3_5DecoderLayer. Hidden states are [hidden, tokens], the token index
+ // slowest, as numpy stores [tokens, hidden].
+
++#include "ace-dit-conv.h"
+ #include "backend.h"
+ #include "ggml-backend.h"
+ #include "ggml.h"
+@@ -96,7 +97,7 @@
      return tensor;
  }
  
@@ -9,7 +17,7 @@
      auto u32 = [&](const char * key) {
          return (int) gf_get_u32(m->file, ("dit." + name + "." + key).c_str());
      };
-@@ -115,7 +115,7 @@
+@@ -115,7 +116,7 @@
      t->eps         = f32("rms_norm_eps");
      t->layers.resize(u32("num_hidden_layers"));
      auto load = [&](const std::string & key) {
@@ -18,7 +26,7 @@
      };
      for (size_t i = 0; i < t->layers.size(); i++) {
          DitLayer &  l = t->layers[i];
-@@ -142,7 +142,7 @@
+@@ -142,7 +143,7 @@
          l.gate        = load(p + "mlp.gate");
          l.up          = load(p + "mlp.up");
          l.down        = load(p + "mlp.down");
@@ -27,7 +35,7 @@
          if (l.q) {
              l.k      = load(p + "attn.k");
              l.v      = load(p + "attn.v");
-@@ -185,9 +185,8 @@
+@@ -185,9 +186,8 @@
      m->backends = backend_init("DiT");
      m->sched    = backend_sched_new(m->backends, 8192);
      wctx_init(&m->weights, 1400);
@@ -39,3 +47,37 @@
      auto load = [&](const char * key) {
          return gf_load_tensor(&m->weights, m->file, key);
      };
+@@ -320,15 +320,24 @@
+     // weight per channel; this needs no transposed copy of the sequence.
+     struct ggml_tensor * qkv      = ggml_mul_mat(ctx, l.qkv, x);  // [2 * key + value, S]
+     const int64_t        channels = qkv->ne[0];
+-    struct ggml_tensor * padded   = ggml_pad_ext(ctx, qkv, 0, 0, t.taps - 1, 0, 0, 0, 0, 0);
+-    struct ggml_tensor * mixed    = NULL;
+-    for (int tap = 0; tap < t.taps; tap++) {
+-        struct ggml_tensor * shifted = ggml_view_2d(ctx, padded, channels, S, padded->nb[1], tap * padded->nb[1]);
+-        struct ggml_tensor * weight  = ggml_view_1d(ctx, l.conv, channels, tap * l.conv->nb[1]);
+-        shifted                      = ggml_mul(ctx, shifted, weight);
+-        mixed                        = mixed ? ggml_add(ctx, mixed, shifted) : shifted;
+-    }
+-    mixed = ggml_silu(ctx, mixed);
++    struct ggml_tensor * mixed;
++    if (&t == &m->backbone && t.taps == 4 && qkv->type == GGML_TYPE_F32 && l.conv->type == GGML_TYPE_F32 &&
++        ggml_is_contiguous(qkv) && ggml_is_contiguous(l.conv) && l.conv->ne[0] == channels && l.conv->ne[1] == 4 &&
++        S <= 65535 * 8 && ggml_nelements(qkv) <= INT32_MAX && channels <= INT32_MAX / 4) {
++        ggml_tensor * inputs[] = { qkv, l.conv };
++        mixed = ggml_custom_4d(ctx, GGML_TYPE_F32, channels, S, 1, 1, inputs, 2,
++                               ace_dit_conv_cpu, GGML_N_TASKS_MAX, nullptr);
++    } else {
++        struct ggml_tensor * padded   = ggml_pad_ext(ctx, qkv, 0, 0, t.taps - 1, 0, 0, 0, 0, 0);
++        mixed = NULL;
++        for (int tap = 0; tap < t.taps; tap++) {
++            struct ggml_tensor * shifted = ggml_view_2d(ctx, padded, channels, S, padded->nb[1], tap * padded->nb[1]);
++            struct ggml_tensor * weight  = ggml_view_1d(ctx, l.conv, channels, tap * l.conv->nb[1]);
++            shifted                      = ggml_mul(ctx, shifted, weight);
++            mixed                        = mixed ? ggml_add(ctx, mixed, shifted) : shifted;
++        }
++        mixed = ggml_silu(ctx, mixed);
++    }
+
+     // Queries and keys are scaled to unit length per head: x * rsqrt(sum(x * x) + 1e-6). The
+     // lengths are taken over all heads at once (the value heads' are not used), which keeps
