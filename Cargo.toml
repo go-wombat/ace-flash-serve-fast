@@ -6,7 +6,7 @@ description = "Local ACE Music V1 Flash inference on NVIDIA CUDA"
 
 [dependencies]
 anyhow = "1"
-clap = { version = "4.6", features = ["derive"] }
+clap = { version = "4.6", features = ["derive", "env"] }
 tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
 rand = "0.9"
 hound = "3.5"

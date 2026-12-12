@@ -41,7 +41,7 @@ if(GGML_CUDA)
     # Existing dependency scans can still point at the original headers on an incremental build.
     set_property(SOURCE bridge.cpp target.cpp APPEND PROPERTY OBJECT_DEPENDS
                  "${overlay}/audio-decoder.h;${overlay}/gguf-weights.h;${overlay}/weight-ctx.h")
-    target_include_directories(ace_bridge BEFORE PRIVATE "${overlay}")
+    target_include_directories(ace_bridge BEFORE PRIVATE "${overlay}" "${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_definitions(ace_bridge PRIVATE ACE_REQUIRE_CUDA)
 
     set(cuda_dir "${LLAMA_DIR}/ggml/src/ggml-cuda")

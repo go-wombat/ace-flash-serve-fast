@@ -1,11 +1,11 @@
 --- a/weight-ctx.h
 +++ b/weight-ctx.h
 @@ -12,6 +12,7 @@
- 
+
  #include "ggml-backend.h"
  #include "ggml.h"
 +#include "mapped-upload.h"
- 
+
  #include <cstddef>
  #include <cstdio>
 @@ -27,6 +28,7 @@
@@ -14,9 +14,21 @@
          size_t               offset;  // byte offset into dst tensor (0 for regular loads)
 +        bool                  mapped = false;
      };
- 
+
      std::vector<PendingCopy> pending;
-@@ -61,7 +63,11 @@
+@@ -50,8 +52,9 @@
+     wctx->pending.reserve(n_tensors);
+ }
+
+-static bool wctx_alloc(WeightCtx * wctx, ggml_backend_t backend) {
+-    wctx->buffer = ggml_backend_alloc_ctx_tensors(wctx->ctx, backend);
++static bool wctx_alloc(WeightCtx * wctx, ggml_backend_t backend, ggml_backend_buffer_type_t type = nullptr) {
++    wctx->buffer = type ? ggml_backend_alloc_ctx_tensors_from_buft(wctx->ctx, type)
++                        : ggml_backend_alloc_ctx_tensors(wctx->ctx, backend);
+     if (!wctx->buffer) {
+         fprintf(stderr, "[WeightCtx] FATAL: failed to allocate backend buffer\n");
+         return false;
+@@ -61,7 +64,11 @@
      ggml_backend_buffer_set_usage(wctx->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
      size_t total = 0;
      for (auto & pc : wctx->pending) {

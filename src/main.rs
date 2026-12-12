@@ -1,4 +1,4 @@
-use ace_flash::{Engine, Song};
+use ace_flash::{Engine, Memory, Song};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use hound::{SampleFormat, WavSpec, WavWriter};
@@ -24,7 +24,7 @@ struct Args {
     /// Description of the music
     #[arg(required_unless_present = "batch", conflicts_with = "batch")]
     prompt: Option<String>,
-    /// YAML sequence of songs, processed with the same resident models
+    /// YAML list of songs or a mapping with memory settings and jobs
     #[arg(long)]
     batch: Option<PathBuf>,
     #[arg(short, long, default_value = "song.wav")]
@@ -46,6 +46,12 @@ struct Args {
     /// AB3 intervals (one extra forward evaluation for the midpoint startup)
     #[arg(long,default_value_t=15,value_parser=clap::value_parser!(u8).range(1..=64))]
     steps: u8,
+    /// Weight placement across GPU and host RAM
+    #[arg(long, value_enum, env = "ACE_MEMORY", default_value = "gpu")]
+    memory: Memory,
+    /// Override the number of DiT layers stored in host RAM between windows
+    #[arg(long, env = "ACE_RAM_LAYERS", value_parser=clap::value_parser!(u8).range(0..=24))]
+    ram_layers: Option<u8>,
     /// Stream interleaved stereo f32le to stdout instead of writing a WAV file
     #[arg(long,conflicts_with_all=["batch","output"])]
     pcm_stdout: bool,
@@ -64,6 +70,26 @@ struct Job {
     seed: Option<u64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    memory: Option<Memory>,
+    ram_layers: Option<u8>,
+    jobs: Vec<Job>,
+}
+
+fn read_batch(input: &str) -> Result<Batch> {
+    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(input)?;
+    if value.is_sequence() {
+        return Ok(Batch {
+            memory: None,
+            ram_layers: None,
+            jobs: serde_yaml_ng::from_value(value)?,
+        });
+    }
+    Ok(serde_yaml_ng::from_value(value)?)
+}
+
 fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -71,13 +97,16 @@ fn parent(path: &Path) -> &Path {
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
     let mut jobs: Vec<Job> = if let Some(batch) = &args.batch {
         ensure!(
             args.lyrics_file.is_none(),
             "specify lyrics per song in batch mode"
         );
-        serde_yaml_ng::from_str(&fs::read_to_string(batch)?)?
+        let batch = read_batch(&fs::read_to_string(batch)?)?;
+        args.memory = batch.memory.unwrap_or(args.memory);
+        args.ram_layers = batch.ram_layers.or(args.ram_layers);
+        batch.jobs
     } else {
         vec![Job {
             prompt: args.prompt.unwrap(),
@@ -116,7 +145,23 @@ fn main() -> Result<()> {
         .map(|j| j.seconds.unwrap_or(args.seconds))
         .max()
         .unwrap();
-    let mut engine = Engine::open(&args.runtime, limit, args.depth)?;
+    eprintln!(
+        "Memory {:?} | DiT {}/24 layers in RAM | LM and decoder {}",
+        args.memory,
+        args.ram_layers.unwrap_or_else(|| args.memory.ram_layers()),
+        if args.memory == Memory::Minimal {
+            "offload"
+        } else {
+            "resident"
+        }
+    );
+    let mut engine = Engine::open_with_memory(
+        &args.runtime,
+        limit,
+        args.depth,
+        args.memory,
+        args.ram_layers,
+    )?;
     eprintln!("Loaded models in {:.2}s", started.elapsed().as_secs_f64());
     for job in jobs.drain(..) {
         let song = Song {
@@ -171,4 +216,35 @@ fn main() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_accepts_lists_and_memory_settings() -> Result<()> {
+        let list = "- {prompt: jazz, output: jazz.wav}";
+        let plain = read_batch(list)?;
+        assert_eq!(plain.jobs.len(), 1);
+        assert!(plain.memory.is_none() && plain.ram_layers.is_none());
+
+        let configured = read_batch(&format!("memory: minimal\nram_layers: 12\njobs:\n{list}"))?;
+        assert_eq!(configured.memory, Some(Memory::Minimal));
+        assert_eq!(configured.ram_layers, Some(12));
+        assert_eq!(configured.jobs[0].prompt, "jazz");
+        assert!(read_batch(&format!("memory: typo\njobs:\n{list}")).is_err());
+        assert!(read_batch(&format!("ram_layer: 8\njobs:\n{list}")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_too_many_layers_before_reading_weights() {
+        assert!(Args::try_parse_from(["ace-flash", "jazz", "--ram-layers", "25"]).is_err());
+        let err = Engine::open_with_memory(Path::new("."), 1, 2, Memory::Fast, Some(25));
+        assert_eq!(
+            err.err().unwrap().to_string(),
+            "ram_layers must be in 0..=24"
+        );
+    }
 }

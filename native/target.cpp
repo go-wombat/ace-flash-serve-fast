@@ -1,6 +1,9 @@
 // Device storage and fused attention primitives for the Rust-owned Flash LM
 // graph.
 #include "dit.h"
+#ifdef ACE_REQUIRE_CUDA
+#include "ram-weights.h"
+#endif
 #include <array>
 #include <cstring>
 #include <memory>
@@ -13,6 +16,9 @@ struct Target {
   GGUFModel file{};
   BackendPair bp{};
   WeightCtx weights{};
+#ifdef ACE_REQUIRE_CUDA
+  RamWeights ram;
+#endif
   WeightCtx vocabulary{};
   WeightCtx::PendingCopy mapped_vocabulary{};
   T *table{};
@@ -71,7 +77,8 @@ static bool load_vocabulary(Target *t, int first, int count) {
   return true;
 }
 
-extern "C" Target *ace_target_open(const char *path, int visits, int context) {
+extern "C" Target *ace_target_open(const char *path, int visits, int context,
+                                    bool offload) {
   auto t = std::make_unique<Target>();
   if (!gf_load(&t->file, path))
     return nullptr;
@@ -115,7 +122,11 @@ extern "C" Target *ace_target_open(const char *path, int visits, int context) {
     }
     gf_load_tensor(&t->weights, file, name);
   }
-  if (!wctx_alloc(&t->weights, t->bp.backend))
+#ifdef ACE_REQUIRE_CUDA
+  if (offload && !t->ram.stage(t->weights))
+    return nullptr;
+#endif
+  if (!offload && !wctx_alloc(&t->weights, t->bp.backend))
     return nullptr;
 #ifdef ACE_REQUIRE_CUDA
   if (!t->table || !wctx_alloc(&t->vocabulary, t->bp.backend))
@@ -148,6 +159,17 @@ extern "C" Target *ace_target_open(const char *path, int visits, int context) {
   ggml_backend_buffer_clear(t->storage, 0);
   return t.release();
 }
+#ifdef ACE_REQUIRE_CUDA
+extern "C" bool ace_target_park(Target *t) {
+  if (!t->ram.resident(t->weights))
+    return false;
+  // KV, convolution history and the recurrent state live in separate storage.
+  release_render_graph(t->ctx, t->sched, t->bp, 8192);
+  t->graph = nullptr;
+  t->ram.release(t->weights);
+  return true;
+}
+#endif
 extern "C" void ace_target_reset(Target *t) {
   ggml_backend_buffer_clear(t->storage, 0);
 }
@@ -163,6 +185,10 @@ extern "C" ggml_context *ace_graph_begin(Target *t, int n, int bucket,
   if (t->ctx)
     ggml_free(t->ctx);
   t->ctx = nullptr;
+#ifdef ACE_REQUIRE_CUDA
+  if (!t->ram.load(t->weights, t->bp.backend))
+    return nullptr;
+#endif
   if ((!t->table || t->table_first != table_first ||
        (table_first && t->table->ne[1] != count)) &&
       !load_vocabulary(t, table_first, count))

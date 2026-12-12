@@ -3,6 +3,7 @@
 #include "audio-decoder.h"
 #include "dit-generate.h"
 #ifdef ACE_REQUIRE_CUDA
+#include "ram-weights.h"
 #include <cuda_runtime_api.h>
 #endif
 #include <algorithm>
@@ -12,6 +13,11 @@ struct Audio {
   Dit dit{};
   DitCondition condition{};
   AudioDecoder codec{};
+#ifdef ACE_REQUIRE_CUDA
+  WeightCtx parked{};
+  RamWeights ram, decoder_ram;
+  ~Audio() { wctx_free(&parked); }
+#endif
 };
 
 #ifdef ACE_REQUIRE_CUDA
@@ -36,11 +42,22 @@ static void release_host_pages(const GGUFModel &file) {
 }
 
 extern "C" Audio *ace_open(const char *dit_path, const char *decoder_path,
-                           const char *refiner) {
+                           const char *refiner, int ram_layers, bool offload_decoder) {
   auto a = std::make_unique<Audio>();
-  dit_load(&a->dit, dit_path, refiner);
+#ifdef ACE_REQUIRE_CUDA
+  if (ram_layers)
+    wctx_init(&a->parked, 1400);
+  dit_load(&a->dit, dit_path, refiner, &a->parked, ram_layers);
+  if (ram_layers && !a->ram.stage(a->parked)) {
+    dit_free(&a->dit);
+    return nullptr;
+  }
   release_host_pages(a->dit.file);
+  audio_decoder_load(&a->codec, decoder_path, offload_decoder ? &a->decoder_ram : nullptr);
+#else
+  dit_load(&a->dit, dit_path, refiner);
   audio_decoder_load(&a->codec, decoder_path);
+#endif
   auto &c = a->codec;
   if (c.chunk != 128 || c.overlap != 32 || c.samples_per_latent != 1920 ||
       c.latent_channels != 128 || c.istft.fft_size != 4096 ||
@@ -57,26 +74,18 @@ extern "C" void ace_close(Audio *a) {
   delete a;
 }
 #ifdef ACE_REQUIRE_CUDA
-// The text encoders, DiT and decoder run sequentially. Release the previous
-// stage's activation buffers before the next stage needs its workspace.
-static void release_render_graph(ggml_context *&ctx, ggml_backend_sched_t &sched,
-                                 BackendPair &backends, int nodes) {
-  if (ctx) {
-    ggml_backend_sched_free(sched);
-    ggml_free(ctx);
-    ctx = nullptr;
-    sched = backend_sched_new(backends, nodes);
-  }
-}
-
-static void release_decoder(AudioDecoder &codec) {
+extern "C" void ace_decoder_window_done(Audio *a) {
+  auto &codec = a->codec;
   release_render_graph(codec.graph_ctx, codec.sched, codec.backends, 4096);
   codec.graph_frames = 0;
+  a->decoder_ram.release(codec.weights);
 }
 
-static void release_backbone(Dit &dit) {
+extern "C" void ace_backbone_done(Audio *a) {
+  auto &dit = a->dit;
   release_render_graph(dit.graph_ctx, dit.sched, dit.backends, 8192);
   dit.graph_audio = -1;
+  a->ram.release(a->parked);
 }
 
 static bool encode_transient(Dit &m, DitTower &tower, const char *name,
@@ -102,8 +111,8 @@ extern "C" bool ace_condition(Audio *a, const int32_t *p, int pn,
                               const int32_t *l, int ln) {
   auto &m = a->dit;
 #ifdef ACE_REQUIRE_CUDA
-  release_decoder(a->codec);
-  release_backbone(m);
+  ace_decoder_window_done(a);
+  ace_backbone_done(a);
   // Zero-length input reuses the rows from the last successful condition.
   // Commit both changes only after every requested tower has succeeded.
   std::vector<float> prompt, lyric;
@@ -123,15 +132,14 @@ extern "C" bool ace_condition(Audio *a, const int32_t *p, int pn,
 #endif
   return true;
 }
-#ifdef ACE_REQUIRE_CUDA
-extern "C" void ace_decoder_window_done(Audio *a) {
-  release_decoder(a->codec);
-}
-#endif
 extern "C" float ace_window(Audio *a, const int32_t *ids, int n, uint64_t seed,
                             float *noise) {
   auto &c = a->condition;
   auto &m = a->dit;
+#ifdef ACE_REQUIRE_CUDA
+  if (!a->ram.load(a->parked, m.backends.backend))
+    return NAN;
+#endif
   c.frames = n;
   c.codes.assign(ids, ids + n);
   c.mask.assign(n, 1);
@@ -151,10 +159,11 @@ extern "C" void ace_velocity(Audio *a, const float *x, float t, float *v) {
 }
 extern "C" bool ace_spectrum(Audio *a, const float *latent, int frames,
                              float *left, float *right, size_t count) {
-#ifdef ACE_REQUIRE_CUDA
-  release_backbone(a->dit);
-#endif
   auto &m = a->codec;
+#ifdef ACE_REQUIRE_CUDA
+  if (!a->decoder_ram.load(m.weights, m.backends.backend))
+    return false;
+#endif
   if (m.graph_frames != frames)
     audio_decoder_build(&m, frames);
   if (ggml_nelements(m.left) != int64_t(count) ||

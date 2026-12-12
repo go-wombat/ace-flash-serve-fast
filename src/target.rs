@@ -7,7 +7,9 @@ use std::ptr::NonNull;
 
 type Ptr = *mut c_void;
 unsafe extern "C" {
-    fn ace_target_open(path: *const c_char, visits: i32, context: i32) -> Ptr;
+    fn ace_target_open(path: *const c_char, visits: i32, context: i32, offload: bool) -> Ptr;
+    #[cfg(feature = "cuda")]
+    fn ace_target_park(target: Ptr) -> bool;
     fn ace_target_close(target: Ptr);
     fn ace_target_reset(target: Ptr);
     fn ace_graph_begin(target: Ptr, n: i32, bucket: i32, table_first: i32, count: i32) -> Ptr;
@@ -91,11 +93,13 @@ pub struct Target {
 }
 
 impl Target {
-    pub fn open(path: &Path, depth: u8, context: usize) -> Result<Self> {
+    pub fn open(path: &Path, depth: u8, context: usize, offload: bool) -> Result<Self> {
         let cpath = CString::new(path.as_os_str().as_encoded_bytes())?;
         let handle = Handle(
-            NonNull::new(unsafe { ace_target_open(cpath.as_ptr(), depth.into(), context as i32) })
-                .context("could not load ACE Q4 target and cache")?,
+            NonNull::new(unsafe {
+                ace_target_open(cpath.as_ptr(), depth.into(), context as i32, offload)
+            })
+            .context("could not load ACE Q4 target and cache")?,
         );
         let w = |name: &str| -> Result<Ptr> {
             let c = CString::new(name)?;
@@ -240,6 +244,12 @@ impl Target {
         self.shape = Some(s);
         Ok(())
     }
+    pub fn park(&mut self) {
+        #[cfg(feature = "cuda")]
+        if unsafe { ace_target_park(self.handle.0.as_ptr()) } {
+            self.shape = None;
+        }
+    }
     pub fn reset(&mut self) {
         unsafe { ace_target_reset(self.handle.0.as_ptr()) };
         self.prefix.clear();
@@ -315,7 +325,7 @@ mod tests {
             .iter()
             .map(|&x| x as i32)
             .collect();
-        let mut target = Target::open(&dir.join("lm-Q4_K_M.gguf"), 2, 512)?;
+        let mut target = Target::open(&dir.join("lm-Q4_K_M.gguf"), 2, 512, false)?;
         let text = [248068, 198, 65, 5022, 25, 220, 16, 22];
         let arm_music = [
             268666, 265444, 259100, 270036, 272758, 253024, 253024, 252644,

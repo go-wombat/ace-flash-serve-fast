@@ -25,7 +25,13 @@ pub(crate) struct DecoderOverlap {
 }
 
 unsafe extern "C" {
-    fn ace_open(dit: *const c_char, decoder: *const c_char, refiner: *const c_char) -> *mut c_void;
+    fn ace_open(
+        dit: *const c_char,
+        decoder: *const c_char,
+        refiner: *const c_char,
+        ram_layers: i32,
+        offload_decoder: bool,
+    ) -> *mut c_void;
     fn ace_close(audio: *mut c_void);
     fn ace_condition(
         audio: *mut c_void,
@@ -35,6 +41,8 @@ unsafe extern "C" {
         llen: i32,
     ) -> bool;
     fn ace_window(audio: *mut c_void, ids: *const i32, n: i32, seed: u64, noise: *mut f32) -> f32;
+    #[cfg(feature = "cuda")]
+    fn ace_backbone_done(audio: *mut c_void);
     #[cfg(feature = "cuda")]
     fn ace_decoder_window_done(audio: *mut c_void);
     fn ace_velocity(audio: *mut c_void, x: *const f32, t: f32, v: *mut f32);
@@ -63,7 +71,7 @@ impl Drop for Audio {
 }
 
 impl Audio {
-    pub fn open(dir: &Path) -> Result<Self> {
+    pub fn open(dir: &Path, ram_layers: u8, offload_decoder: bool) -> Result<Self> {
         let path = |name| -> Result<_> {
             let path = dir.join(name);
             ensure!(
@@ -82,9 +90,16 @@ impl Audio {
             "invalid DiT refiner digest"
         );
         let digest = CString::new(digest.trim())?;
-        let handle =
-            NonNull::new(unsafe { ace_open(dit.as_ptr(), codec.as_ptr(), digest.as_ptr()) })
-                .context("unsupported audio decoder configuration")?;
+        let handle = NonNull::new(unsafe {
+            ace_open(
+                dit.as_ptr(),
+                codec.as_ptr(),
+                digest.as_ptr(),
+                ram_layers.into(),
+                offload_decoder,
+            )
+        })
+        .context("failed to load DiT or audio decoder weights")?;
         Ok(Self {
             handle,
             istft: StereoIstft::new(),
@@ -149,6 +164,7 @@ impl Audio {
                 noise.as_mut_ptr(),
             )
         };
+        ensure!(shift.is_finite(), "failed to load DiT weights into VRAM");
         let redo = (reference.len() / DIM).min(LOCK_BLEND);
         let locked = reference.len() - redo * DIM;
         let mut input = vec![0.; noise.len()];
@@ -168,6 +184,10 @@ impl Audio {
                 )
             };
         });
+        #[cfg(feature = "cuda")]
+        unsafe {
+            ace_backbone_done(self.handle.as_ptr())
+        };
         state[..locked].copy_from_slice(&reference[..locked]);
         for row in 0..redo {
             let blend = row as f32 / (redo - 1).max(1) as f32;
@@ -228,14 +248,14 @@ impl Audio {
             } else {
                 let samples = self.decode_chunk(&latent[start * DIM..end * DIM])?;
                 // Save the two blocks wholly inside the next window's locked prefix.
-                if aligned && !final_window {
-                    if let Some(i) = [OVERLAP_START, OVERLAP_START + STRIDE]
+                if aligned
+                    && !final_window
+                    && let Some(i) = [OVERLAP_START, OVERLAP_START + STRIDE]
                         .iter()
                         .position(|&offset| offset == start)
-                    {
-                        overlap.blocks[i].clear();
-                        overlap.blocks[i].extend_from_slice(samples);
-                    }
+                {
+                    overlap.blocks[i].clear();
+                    overlap.blocks[i].extend_from_slice(samples);
                 }
                 samples
             };
@@ -277,7 +297,7 @@ mod tests {
     fn overlap_matches_independent_windows() -> Result<()> {
         let weights =
             std::env::var_os("ACE_TEST_WEIGHTS").unwrap_or_else(|| ".runtime/gguf".into());
-        let mut audio = Audio::open(Path::new(&weights))?;
+        let mut audio = Audio::open(Path::new(&weights), 0, false)?;
         let mut rng = StdRng::seed_from_u64(75);
         let mut latent: Vec<f32> = (0..WINDOW * DIM)
             .map(|_| rng.random_range(-1.0..1.0))

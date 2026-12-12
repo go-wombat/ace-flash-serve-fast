@@ -15,7 +15,7 @@ pub struct Lm {
     think: i32,
 }
 impl Lm {
-    pub fn open(root: &Path, depth: u8, context: usize) -> Result<Self> {
+    pub fn open(root: &Path, depth: u8, context: usize, offload: bool) -> Result<Self> {
         ensure!((1..=3).contains(&depth), "invalid loop count");
         let dir = root.join("gguf");
         let tokenizer =
@@ -33,7 +33,7 @@ impl Lm {
             special("<|im_end|>")?,
             special("</think>")?,
         );
-        let target = Target::open(&dir.join("lm-Q4_K_M.gguf"), depth, context)?;
+        let target = Target::open(&dir.join("lm-Q4_K_M.gguf"), depth, context, offload)?;
         Ok(Self {
             target,
             tokenizer,
@@ -44,6 +44,9 @@ impl Lm {
             end,
             think,
         })
+    }
+    pub fn park(&mut self) {
+        self.target.park();
     }
     pub fn encode(&self, text: &str) -> Result<Vec<i32>> {
         let enc = self
@@ -59,7 +62,7 @@ impl Lm {
         limit: usize,
         seed: u64,
         music: bool,
-        mut emit: impl FnMut(i32) -> Result<()>,
+        mut emit: impl FnMut(i32, &mut Target) -> Result<()>,
     ) -> Result<Option<i32>> {
         ensure!(
             !prefix.is_empty() && prefix.len() + limit <= self.context,
@@ -145,7 +148,7 @@ impl Lm {
             if id == self.eos || id == self.end || (!music && id == self.think) {
                 return Ok(Some(id));
             }
-            emit(id)?;
+            emit(id, &mut self.target)?;
             history.push(id);
             if i + 1 < limit {
                 self.target.forward(&[id], start, count, keep)?;
@@ -155,7 +158,7 @@ impl Lm {
     }
     pub fn plan(&mut self, prefix: &[i32], seed: u64) -> Result<String> {
         let mut ids = Vec::new();
-        let stop = self.sample(prefix, 1024, seed, false, |id| {
+        let stop = self.sample(prefix, 1024, seed, false, |id, _| {
             ids.push(id as u32);
             Ok(())
         })?;
@@ -173,12 +176,12 @@ impl Lm {
         prefix: &[i32],
         limit: usize,
         seed: u64,
-        mut emit: impl FnMut(i32) -> Result<()>,
+        mut emit: impl FnMut(i32, &mut Target) -> Result<()>,
     ) -> Result<usize> {
         let first = self.first;
         let mut n = 0;
-        self.sample(prefix, limit, seed, true, |id| {
-            emit(id - first)?;
+        self.sample(prefix, limit, seed, true, |id, target| {
+            emit(id - first, target)?;
             n += 1;
             Ok(())
         })?;

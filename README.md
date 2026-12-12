@@ -22,7 +22,7 @@ First Rust build → ace-flash-serve-fast. Same jazz trio, same GPU, **byte-for-
 
 ## GPU memory
 
-**6.5 GiB of VRAM and less than 1 GiB of system RAM** for the [full three-minute track](#quick-start).
+**6.5 GiB of VRAM and less than 1 GiB of system RAM** with the default `gpu` profile.
 
 | | First Rust build | ace-flash-serve-fast | Saved |
 | --- | ---: | ---: | ---: |
@@ -30,6 +30,19 @@ First Rust build → ace-flash-serve-fast. Same jazz trio, same GPU, **byte-for-
 | Peak system RAM | 5,456 MiB | **771 MiB** | **86%** |
 
 The engine unloads both text encoders after reading the prompt and shrinks the vocabulary on the GPU from **450 to 53 MiB**.
+
+### Memory profiles
+
+**3.56 GiB peak VRAM for three minutes of music.** All four profiles produced a byte-for-byte identical WAV on the [jazz trio](#quick-start).
+
+| Profile | DiT layers in RAM | Peak VRAM | Peak RAM | Generation |
+| --- | ---: | ---: | ---: | ---: |
+| `gpu` (default) | 0 | 6,644 MiB | **771 MiB** | 59.39 s |
+| `fast` | 8 | 5,770 MiB | 1,637 MiB | 58.32 s |
+| `balanced` | 16 | 4,928 MiB | 2,510 MiB | 59.78 s |
+| `minimal` | 20 | **3,642 MiB** | 4,215 MiB | 61.75 s |
+
+`balanced` saves **1.68 GiB of VRAM** and keeps the track under a minute. `minimal` also keeps the music model and decoder weights in system RAM between uses. CUDA runs every model. Each audio window needs just one upload of the selected DiT layers for all diffusion steps.
 
 ## Supported hardware
 
@@ -82,6 +95,22 @@ Save as `jobs.yaml` and run `docker start -ai ace-flash < jobs.yaml`. The engine
   output: ballad.wav
 ```
 
+### Choose a memory profile
+
+Switch [profiles](#memory-profiles) on each start of the same container. One setting covers the whole batch.
+
+```sh
+docker start -ai ace-flash <<'YAML'
+memory: minimal
+jobs:
+  - prompt: Late night jazz with upright bass and brushed drums
+    seconds: 180
+    output: midnight.wav
+YAML
+```
+
+Set `ram_layers: 12` alongside `memory` to choose exactly how many DiT layers to store in RAM (0–24). Batch settings override CLI flags, which override `ACE_MEMORY` and `ACE_RAM_LAYERS`. Rust callers can use `Engine::open_with_memory`.
+
 ### Streaming
 
 Pipe the local binary to a player or pass an audio callback to the Rust [Engine](src/lib.rs).
@@ -104,7 +133,9 @@ CUDA_ARCH=120 cargo build --locked --release --features cuda
 | `--language` | Automatic | Set the vocal language. |
 | `--output` | `song.wav` | Write a 48 kHz stereo float WAV. |
 | `--pcm-stdout` | Off | Stream interleaved stereo float32 samples to stdout. |
-| `--batch` | | Read a YAML list of songs. |
+| `--memory` | `gpu` | Select `gpu`, `fast`, `balanced` or `minimal`. |
+| `--ram-layers` | Profile | Override the DiT layer count in RAM, 0–24. |
+| `--batch` | | Read a YAML list of songs or a batch with memory settings. |
 | `--runtime` | `.runtime` | Directory containing `gguf/`. Docker uses `/weights`. |
 
 ## How it works

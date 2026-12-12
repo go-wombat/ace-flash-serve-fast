@@ -1,4 +1,4 @@
-//! Local generation with a resident looped target and a resident audio graph.
+//! Local music generation with configurable weight placement.
 mod audio;
 mod lm;
 mod prompt;
@@ -10,6 +10,28 @@ use anyhow::{Context, Result, ensure};
 use audio::{Audio, CONTEXT, DIM, SAMPLES, WINDOW};
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+/// Weight placement between render stages. Computation stays on the GPU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Memory {
+    #[default]
+    Gpu,
+    Fast,
+    Balanced,
+    Minimal,
+}
+
+impl Memory {
+    pub fn ram_layers(self) -> u8 {
+        match self {
+            Self::Gpu => 0,
+            Self::Fast => 8,
+            Self::Balanced => 16,
+            Self::Minimal => 20,
+        }
+    }
+}
 
 pub struct Engine {
     lm: lm::Lm,
@@ -41,6 +63,25 @@ pub struct Stats {
 
 impl Engine {
     pub fn open(runtime: &Path, max_seconds: u32, loop_depth: u8) -> Result<Self> {
+        Self::open_with_memory(runtime, max_seconds, loop_depth, Memory::Gpu, None)
+    }
+
+    /// Override the preset's DiT layer count with 0..=24. Minimal also parks
+    /// the Flash LM and audio decoder weights between their respective stages.
+    pub fn open_with_memory(
+        runtime: &Path,
+        max_seconds: u32,
+        loop_depth: u8,
+        memory: Memory,
+        ram_layers: Option<u8>,
+    ) -> Result<Self> {
+        let layers = ram_layers.unwrap_or_else(|| memory.ram_layers());
+        let minimal = memory == Memory::Minimal;
+        ensure!(layers <= 24, "ram_layers must be in 0..=24");
+        ensure!(
+            cfg!(feature = "cuda") || (layers == 0 && !minimal),
+            "RAM offload requires the CUDA build"
+        );
         ensure!(
             (1..=600).contains(&max_seconds),
             "maximum duration must be 1..600 seconds"
@@ -49,10 +90,10 @@ impl Engine {
         let context = (25 * max_seconds as usize + 8192)
             .next_multiple_of(256)
             .min(24576);
-        let lm = lm::Lm::open(runtime, loop_depth, context)?;
+        let lm = lm::Lm::open(runtime, loop_depth, context, minimal)?;
         Ok(Self {
             lm,
-            audio: Audio::open(&runtime.join("gguf"))?,
+            audio: Audio::open(&runtime.join("gguf"), layers, minimal)?,
             max_seconds,
             usable: true,
         })
@@ -107,6 +148,7 @@ impl Engine {
         let mut lyric = self.lm.encode(&plan.lyric)?;
         caption.truncate(512);
         lyric.truncate(2048);
+        self.lm.park();
         self.audio.condition(caption, lyric)?;
         let conditioning = condition_start.elapsed();
         let mut timeline = Timeline::default();
@@ -137,19 +179,24 @@ impl Engine {
         // An interrupted generation may leave the recurrent state ahead of the published audio.
         self.usable = false;
         let music_start = Instant::now();
-        let frames = self
-            .lm
-            .music(&prefix, budget, song.seed.wrapping_add(1), |token| {
+        let frames = self.lm.music(
+            &prefix,
+            budget,
+            song.seed.wrapping_add(1),
+            |token, target| {
                 ids.push(token);
                 received += 1;
                 if ids.len() == WINDOW {
+                    target.park();
                     render(&ids, &mut timeline, received == budget)?;
                     ids.drain(..WINDOW - CONTEXT);
                 }
                 Ok(())
-            })?;
+            },
+        )?;
         ensure!(frames >= 2, "model ended before it generated enough music");
         if ids.len() > timeline.reference.len() / DIM {
+            self.lm.park();
             render(&ids, &mut timeline, true)?;
         } else {
             emit(&timeline.tail)?;

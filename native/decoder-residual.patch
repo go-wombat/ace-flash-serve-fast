@@ -1,14 +1,36 @@
 --- a/audio-decoder.h
 +++ b/audio-decoder.h
-@@ -11,6 +11,7 @@
+@@ -11,9 +11,11 @@
  // convert/convert_audio_decoder.py rewrites the transposed convolutions into that form (one
  // output channel per phase) and depth_to_space below interleaves the phases.
- 
+
 +#include "ace-decoder-residual.h"
  #include "backend.h"
  #include "gguf-weights.h"
  #include "istft.h"
-@@ -173,15 +174,26 @@
++#include "ram-weights.h"
+
+ #include <chrono>
+ #include <string>
+@@ -66,7 +68,7 @@
+     double seconds_graph, seconds_istft;  // time spent since load
+ };
+
+-static void audio_decoder_load(AudioDecoder * m, const char * path) {
++static void audio_decoder_load(AudioDecoder * m, const char * path, RamWeights * ram = nullptr) {
+     GGUFModel gf = {};
+     if (!gf_load(&gf, path)) {
+         fprintf(stderr, "[AudioDecoder] FATAL: cannot load %s\n", path);
+@@ -112,7 +114,7 @@
+     }
+     m->output_w = load("output.weight");
+     m->output_b = load("output.bias");
+-    if (!wctx_alloc(&m->weights, m->backends.backend)) {
++    if (!(ram ? ram->stage(m->weights) : wctx_alloc(&m->weights, m->backends.backend))) {
+         exit(1);
+     }
+     gf_close(&gf);
+@@ -173,15 +175,26 @@
      const int64_t        frequency = x->ne[0] * b.stride_freq, time = x->ne[1] * b.stride_time;
      // Shortcut: the 1x1 projection, then nearest upsampling (the two commute).
      struct ggml_tensor * shortcut = audio_decoder_conv(ctx, b.shortcut_w, x, 0);

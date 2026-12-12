@@ -8,25 +8,31 @@
  #include "backend.h"
  #include "ggml-backend.h"
  #include "ggml.h"
-@@ -96,7 +97,7 @@
+@@ -96,7 +97,8 @@
      return tensor;
  }
- 
+
 -static void dit_load_tower(Dit * m, DitTower * t, const std::string & name) {
-+static void dit_load_tower(Dit * m, DitTower * t, const std::string & name, WeightCtx * weights) {
++static void dit_load_tower(Dit * m, DitTower * t, const std::string & name, WeightCtx * resident,
++                           WeightCtx * parked = nullptr, size_t ram_layers = 0) {
      auto u32 = [&](const char * key) {
          return (int) gf_get_u32(m->file, ("dit." + name + "." + key).c_str());
      };
-@@ -115,7 +116,7 @@
+@@ -114,10 +116,12 @@
+     t->rope_theta  = f32("rope_theta");
      t->eps         = f32("rms_norm_eps");
      t->layers.resize(u32("num_hidden_layers"));
++    WeightCtx * weights = resident;
      auto load = [&](const std::string & key) {
 -        return gf_load_tensor(&m->weights, m->file, key);
 +        return gf_load_tensor(weights, m->file, key);
      };
      for (size_t i = 0; i < t->layers.size(); i++) {
++        weights = i < ram_layers ? parked : resident;
          DitLayer &  l = t->layers[i];
-@@ -142,7 +143,7 @@
+         std::string p = name + ".layer." + std::to_string(i) + ".";
+         l             = {};
+@@ -142,7 +146,7 @@
          l.gate        = load(p + "mlp.gate");
          l.up          = load(p + "mlp.up");
          l.down        = load(p + "mlp.down");
@@ -35,19 +41,35 @@
          if (l.q) {
              l.k      = load(p + "attn.k");
              l.v      = load(p + "attn.v");
-@@ -185,9 +186,8 @@
+@@ -161,10 +165,11 @@
+             l.gdn_norm = load(p + "gdn.norm");
+         }
+     }
+-    t->norm = load(name + ".norm");
+-}
+-
+-static void dit_load(Dit * m, const char * path, const char * expected_refiner = NULL) {
++    t->norm = gf_load_tensor(resident, m->file, name + ".norm");
++}
++
++static void dit_load(Dit * m, const char * path, const char * expected_refiner = NULL,
++                     WeightCtx * parked = nullptr, size_t ram_layers = 0) {
+     m->file = {};
+     if (!gf_load(&m->file, path)) {
+         fprintf(stderr, "[DiT] FATAL: cannot load %s\n", path);
+@@ -185,9 +190,8 @@
      m->backends = backend_init("DiT");
      m->sched    = backend_sched_new(m->backends, 8192);
      wctx_init(&m->weights, 1400);
 -    dit_load_tower(m, &m->backbone, "backbone");
 -    dit_load_tower(m, &m->prompt, "prompt");
 -    dit_load_tower(m, &m->lyric, "lyric");
-+    dit_load_tower(m, &m->backbone, "backbone", &m->weights);
++    dit_load_tower(m, &m->backbone, "backbone", &m->weights, parked, ram_layers);
 +    // The bridge loads each text tower into a temporary buffer during conditioning.
      auto load = [&](const char * key) {
          return gf_load_tensor(&m->weights, m->file, key);
      };
-@@ -320,15 +320,24 @@
+@@ -320,15 +324,24 @@
      // weight per channel; this needs no transposed copy of the sequence.
      struct ggml_tensor * qkv      = ggml_mul_mat(ctx, l.qkv, x);  // [2 * key + value, S]
      const int64_t        channels = qkv->ne[0];
