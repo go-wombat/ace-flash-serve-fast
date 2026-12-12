@@ -61,10 +61,10 @@
   </g>
   <g class="fast" font-size="15">
     <text x="20" y="249">RTX PRO 2000</text>
-    <rect x="206" y="235" width="91.93" height="18" rx="3"/>
-    <text x="307.93" y="249" font-weight="600">3.17×</text>
-    <rect x="522" y="235" width="182.00" height="18" rx="3"/>
-    <text x="714.00" y="249" font-weight="600">175</text>
+    <rect x="206" y="235" width="95.12" height="18" rx="3"/>
+    <text x="311.12" y="249" font-weight="600">3.28×</text>
+    <rect x="522" y="235" width="180.96" height="18" rx="3"/>
+    <text x="712.96" y="249" font-weight="600">174</text>
   </g>
   <g class="stock" font-size="15">
     <text x="20" y="289">RTX 2080 Ti</text>
