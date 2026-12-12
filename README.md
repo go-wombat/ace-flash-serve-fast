@@ -8,17 +8,17 @@ Full songs from a prompt or your own lyrics. Up to 10 minutes of 48 kHz stereo, 
 
 ## Speed
 
-**Three minutes of music in 61 seconds. First audio in 8.6 seconds.**
+**Three minutes of music in 59 seconds. First audio in 8.4 seconds.**
 
-The music model writes **158 tokens/s on a 70 W RTX PRO 2000**. [ACE reports 151 tokens/s on an RTX 4090](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/main/docs/RESULTS.md#speed) with vLLM INT4.
+The music model writes **159 tokens/s on a 70 W RTX PRO 2000**. [ACE reports 151 tokens/s on an RTX 4090](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/main/docs/RESULTS.md#speed) with vLLM INT4.
 
 First Rust build → ace-flash-serve-fast. Same jazz trio, same GPU, **byte-for-byte identical WAV**.
 
 | | RTX PRO 2000 |
 | --- | :---: |
-| Full track | **1.54×**<br><sub>94.77 → 61.36 s</sub> |
-| Audio decoder | **2.9×**<br><sub>47.68 → 16.56 s</sub> |
-| Diffusion transformer | **1.24×**<br><sub>18.14 → 14.65 s</sub> |
+| Full track | **1.60×**<br><sub>94.77 → 59.39 s</sub> |
+| Audio decoder | **2.9×**<br><sub>47.68 → 16.40 s</sub> |
+| Diffusion transformer | **1.41×**<br><sub>18.14 → 12.91 s</sub> |
 
 ## GPU memory
 
@@ -27,7 +27,7 @@ First Rust build → ace-flash-serve-fast. Same jazz trio, same GPU, **byte-for-
 | | First Rust build | ace-flash-serve-fast | Saved |
 | --- | ---: | ---: | ---: |
 | Peak VRAM | 9,402 MiB | **6,644 MiB** | **29%** |
-| Peak system RAM | 5,456 MiB | **774 MiB** | **86%** |
+| Peak system RAM | 5,456 MiB | **771 MiB** | **86%** |
 
 The engine unloads both text encoders after reading the prompt and shrinks the vocabulary on the GPU from **450 to 53 MiB**.
 
@@ -110,7 +110,7 @@ CUDA_ARCH=120 cargo build --locked --release --features cuda
 ## How it works
 
 - **Music generation.** ACE’s looped Qwen3.5 writes a song plan and 25 music tokens per second of audio. Rust keeps a separate cache for each pass through the shared layers.
-- **Diffusion.** The DiT turns music tokens into overlapping windows of audio. A single CUDA kernel handles causal padding, convolution and SiLU.
+- **Diffusion.** The DiT turns music tokens into overlapping windows of audio. CUDA fuses causal padding, convolution and SiLU. On Blackwell SM120, the gate and up projections share one FP16 input and feed a fused SwiGLU kernel.
 - **Audio decoding.** Fused Snake activations and tiled convolutions run on the GPU. The decoder reuses audio where windows overlap and reconstructs both stereo channels with one inverse FFT per frame.
 
 ## License
