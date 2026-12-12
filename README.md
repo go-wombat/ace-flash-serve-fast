@@ -6,32 +6,32 @@ Full songs from a prompt or your own lyrics. Up to 10 minutes of 48 kHz stereo, 
 
 **[3.08× real time](#speed) in `fast`. [69% less VRAM](#gpu-memory) in `minimal`.**
 
-<img src="docs/vram.svg" width="820" alt="Stock ACE used 11,842 MiB at startup. Peak VRAM for a full song was 44% lower in gpu, 51% lower in fast, 58% lower in balanced and 69% lower in minimal.">
+<img src="docs/speed.svg" width="820" alt="Streaming speed by engine and GPU. On RTX PRO 2000, ace-flash-serve-fast runs at 3.08× real time and 162 music tokens/s. Stock ACE on RTX 4090 runs at 5.65× real time and 151 music tokens/s.">
+
+The chart compares our `fast` run on a **70 W RTX PRO 2000** with [ACE’s published streaming results](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/54cc0996633b726a1d01c7cec9e05816ef9b758e/docs/RESULTS.md#speed) on other GPUs. Both use direct generation without a separate score.
 
 ## Speed
 
-All four modes generated the [same three-minute jazz track](#quick-start) on a 70 W RTX PRO 2000 Blackwell. **The WAV files matched byte for byte.**
+All four modes generated the [same three-minute jazz track](#quick-start) on the RTX PRO 2000. **The WAV files matched byte for byte.**
 
 | | `gpu` | `fast` | `balanced` | `minimal` |
 | --- | ---: | ---: | ---: | ---: |
-| Real time | **3.03×** | **3.08×** | **3.01×** | **2.91×** |
-| Music tokens/s | 159 | 162 | 161 | 156 |
-| Peak VRAM | 6,644 MiB | 5,770 MiB | 4,928 MiB | **3,642 MiB** |
-| VRAM saved | 44% | 51% | 58% | **69%** |
-| Peak system RAM | **771 MiB** | 1,637 MiB | 2,510 MiB | 4,215 MiB |
-
-VRAM savings are relative to the **11,842 MiB** used by [stock ACE](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash#quick-start) at startup on the same GPU.
+| Full song | **3.03×**<br><sub>59.39 s</sub> | **3.08×**<br><sub>58.32 s</sub> | **3.01×**<br><sub>59.78 s</sub> | **2.91×**<br><sub>61.75 s</sub> |
+| First audio | 8.41 s | **8.21 s** | 8.40 s | 8.79 s |
+| Music tokens/s | 159 | **162** | 161 | 156 |
 
 ## GPU memory
 
-Set `memory` in your [batch](#quick-start) to switch modes in the same container. All four run inference on the GPU.
+[Stock ACE](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash#quick-start) used **11,842 MiB** at startup on the same GPU. The table compares that figure with each mode’s peak for the full song.
 
-| Mode | When to use it | Weights kept in RAM between stages |
-| --- | --- | --- |
-| `gpu` (default) | Minimize system RAM use. | No weight offload |
-| `fast` | Get the fastest render. | 8 of 24 diffusion layers |
-| `balanced` | Share the GPU with another model. | 16 of 24 diffusion layers |
-| `minimal` | Use the least VRAM. | 20 of 24 diffusion layers, the music model and the audio decoder |
+| Mode | Best for | Weights in RAM between stages | Peak VRAM | Saved | Peak RAM |
+| --- | --- | --- | ---: | ---: | ---: |
+| `gpu` (default) | Lowest RAM use | None offloaded | 6,644 MiB | 44% | **771 MiB** |
+| `fast` | Fastest render | 8 diffusion layers | 5,770 MiB | 51% | 1,637 MiB |
+| `balanced` | Sharing the GPU | 16 diffusion layers | 4,928 MiB | 58% | 2,510 MiB |
+| `minimal` | Lowest VRAM use | 20 diffusion layers, music model and decoder | **3,642 MiB** | **69%** | 4,215 MiB |
+
+Set `memory` in your [batch](#quick-start) to switch modes in the same container. All four run inference on the GPU.
 
 ## Supported hardware
 
