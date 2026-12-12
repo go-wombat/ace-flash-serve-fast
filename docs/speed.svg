@@ -61,8 +61,8 @@
   </g>
   <g class="fast" font-size="15">
     <text x="20" y="249">RTX PRO 2000</text>
-    <rect x="206" y="235" width="96.86" height="18" rx="3"/>
-    <text x="312.86" y="249" font-weight="600">3.34×</text>
+    <rect x="206" y="235" width="102.95" height="18" rx="3"/>
+    <text x="318.95" y="249" font-weight="600">3.55×</text>
     <rect x="522" y="235" width="185.12" height="18" rx="3"/>
     <text x="717.12" y="249" font-weight="600">178</text>
   </g>
