@@ -1,12 +1,12 @@
-![ace-flash-serve-fast · 3.28× real time in fast · 69% less VRAM in minimal vs ACE startup](docs/banner.png)
+![ace-flash-serve-fast · 3.34× real time in fast · 69% less VRAM in minimal vs ACE startup](docs/banner.png)
 
 A fast Rust and CUDA engine for [ACE Music V1 Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash) on NVIDIA GPUs.
 
 Full songs from a prompt or your own lyrics. Up to 10 minutes of 48 kHz stereo, streamed as you generate. One Docker image. No Python or PyTorch required at runtime.
 
-**[3.28× real time](#speed) in `fast`. [69% less VRAM](#gpu-memory) in `minimal`.**
+**[3.34× real time](#speed) in `fast`. [69% less VRAM](#gpu-memory) in `minimal`.**
 
-<img src="docs/speed.svg" width="820" alt="Streaming speed by engine and GPU. On RTX PRO 2000, ace-flash-serve-fast runs at 3.28× real time and 174 music tokens/s. Stock ACE on RTX 4090 runs at 5.65× real time and 151 music tokens/s.">
+<img src="docs/speed.svg" width="820" alt="Streaming speed by engine and GPU. On RTX PRO 2000, ace-flash-serve-fast runs at 3.34× real time and 178 music tokens/s. Stock ACE on RTX 4090 runs at 5.65× real time and 151 music tokens/s.">
 
 The chart compares our `fast` run on a **70 W RTX PRO 2000** with [ACE’s published streaming results](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/54cc0996633b726a1d01c7cec9e05816ef9b758e/docs/RESULTS.md#speed) on other GPUs. Both use direct generation without a separate score.
 
@@ -16,9 +16,9 @@ All four modes generated the [same three-minute jazz track](#quick-start) on the
 
 | | `gpu` | `fast` | `balanced` | `minimal` |
 | --- | ---: | ---: | ---: | ---: |
-| Full song | **3.03×**<br><sub>59.39 s</sub> | **3.28×**<br><sub>54.89 s</sub> | **3.01×**<br><sub>59.78 s</sub> | **2.91×**<br><sub>61.75 s</sub> |
-| First audio | 8.41 s | **7.83 s** | 8.40 s | 8.79 s |
-| Music tokens/s | 159 | **174** | 161 | 156 |
+| Full song | **3.03×**<br><sub>59.39 s</sub> | **3.34×**<br><sub>53.84 s</sub> | **3.01×**<br><sub>59.78 s</sub> | **2.91×**<br><sub>61.75 s</sub> |
+| First audio | 8.41 s | **7.74 s** | 8.40 s | 8.79 s |
+| Music tokens/s | 159 | **178** | 161 | 156 |
 
 ## GPU memory
 
