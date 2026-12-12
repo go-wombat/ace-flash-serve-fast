@@ -53,7 +53,7 @@ unsafe extern "C" {
     fn ggml_sub(c: Ptr, a: Ptr, b: Ptr) -> Ptr;
     fn ggml_mul(c: Ptr, a: Ptr, b: Ptr) -> Ptr;
     fn ggml_div(c: Ptr, a: Ptr, b: Ptr) -> Ptr;
-    fn ace_target_norm(c: Ptr, x: Ptr, w: Ptr) -> Ptr;
+    fn ace_target_norm(c: Ptr, x: *mut Ptr, w: Ptr) -> Ptr;
     fn ggml_sum_rows(c: Ptr, x: Ptr) -> Ptr;
     fn ggml_scale_bias(c: Ptr, x: Ptr, scale: f32, bias: f32) -> Ptr;
     fn ggml_mul_mat(c: Ptr, w: Ptr, x: Ptr) -> Ptr;
@@ -245,7 +245,7 @@ impl Target {
             );
             ensure!(!c.is_null(), "cannot load target vocabulary");
             let linear = |x, w| ggml_mul_mat(c, w, x);
-            let norm = |x, w| ace_target_norm(c, x, w);
+            let norm = |x: &mut Ptr, w| ace_target_norm(c, x, w);
             let mut x = ace_embed(target, std::ptr::null_mut());
             let mut write = std::ptr::null_mut();
             let mut length = std::ptr::null_mut();
@@ -274,7 +274,7 @@ impl Target {
                     x = ggml_add(c, ggml_sub(c, retained, parallel), write);
                 }
                 let l = &self.layers[physical];
-                let h = norm(x, l.input);
+                let h = norm(&mut x, l.input);
                 let mixed = match l.mixer {
                     Mixer::Attention([q, k, v, qn, kn, out]) => linear(
                         ace_attention(
@@ -303,7 +303,7 @@ impl Target {
                     ),
                 };
                 x = ggml_add(c, x, mixed);
-                let h = norm(x, l.post);
+                let h = norm(&mut x, l.post);
                 x = ggml_add(
                     c,
                     x,
@@ -318,7 +318,7 @@ impl Target {
                     ace_tap(target, slot as i32, x);
                 }
             }
-            let logits = ace_head(target, norm(x, self.output_norm), s.first, s.count);
+            let logits = ace_head(target, norm(&mut x, self.output_norm), s.first, s.count);
             ensure!(
                 ace_graph_finish(target, logits, s.keep),
                 "cannot allocate target graph"

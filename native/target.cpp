@@ -386,21 +386,34 @@ static T *delta_scan(Target *t, Bank &b, T *q, T *k, T *v, T *g, T *beta) {
 }
 
 #ifdef ACE_REQUIRE_CUDA
-static T *packed_norm(ggml_context *c, T *x, T *w, T *z = nullptr) {
-  T *args[] = {x, w, z};
-  auto *out = ggml_custom_4d(c, GGML_TYPE_F32, ace_qwen::normalized, 1, 1, 1,
-                             args, z ? 3 : 2, ace_qwen::normalize, 1, nullptr);
-  return ggml_view_1d(c, out, ace_qwen::hidden, 0);
+static T *packed_norm(ggml_context *c, T *x, T *w, T *extra = nullptr, T **skip = nullptr) {
+  using namespace ace_qwen;
+  T *args[] = {x, w, extra};
+  auto *out = ggml_custom_4d(c, GGML_TYPE_F32, skip ? with_residual : normalized,
+                             1, 1, 1, args, extra ? 3 : 2, normalize, 1, nullptr);
+  if (skip)
+    *skip = ggml_view_1d(c, out, hidden, normalized * sizeof(float));
+  return ggml_view_1d(c, out, hidden, 0);
 }
 #endif
 
-extern "C" T *ace_target_norm(ggml_context *c, T *x, T *w) {
+extern "C" T *ace_target_norm(ggml_context *c, T **skip, T *w) {
+  auto *x = *skip;
 #ifdef ACE_REQUIRE_CUDA
   if (ggml_is_vector(x) && x->ne[0] == ace_qwen::hidden &&
       x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
       w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) &&
-      ggml_are_same_shape(x, w))
+      ggml_are_same_shape(x, w)) {
+    // Replace the pending add before either of its two consumers enters
+    // the graph. The next residual reads the raw sum, never the RMS output.
+    auto dense = [x](T *v) {
+      return v->type == GGML_TYPE_F32 && ggml_is_contiguous(v) &&
+             ggml_are_same_shape(x, v) && v->view_offs % 16 == 0;
+    };
+    if (x->op == GGML_OP_ADD && dense(x->src[0]) && dense(x->src[1]))
+      return packed_norm(c, x->src[0], w, x->src[1], skip);
     return packed_norm(c, x, w);
+  }
 #endif
   return dit_norm(c, x, w, 1e-6f);
 }

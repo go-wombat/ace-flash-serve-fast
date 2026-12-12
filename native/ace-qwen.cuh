@@ -70,15 +70,24 @@ static __device__ __forceinline__ void pack_q8(float4 v, int i, block_q8_1 *out)
     if (i % 8 == 0) block.ds = make_half2(d, d * sum);
 }
 
-template<bool gated>
-static __global__ void norm_q8(const float4 *input, const float4 *norm, const float4 *z, float4 *out) {
+enum class Norm { plain, gated, residual };
+
+template<Norm mode>
+static __global__ void norm_q8(const float4 *input, const float4 *norm, const float4 *extra, float4 *out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    const float4 x = input[i], w = norm[threadIdx.x];
-    const float scale = rms<gated ? width : hidden>(x, 1.e-6f);
+    float4 x = input[i];
+    if constexpr (mode == Norm::residual) {
+        static_assert(normalized % 4 == 0);
+        const float4 y = extra[i];
+        x = make_float4(x.x + y.x, x.y + y.y, x.z + y.z, x.w + y.w);
+        out[normalized / 4 + i] = x;
+    }
+    const float4 w = norm[threadIdx.x];
+    const float scale = rms<mode == Norm::gated ? width : hidden>(x, 1.e-6f);
     float4 v = make_float4(scale * x.x * w.x, scale * x.y * w.y,
                            scale * x.z * w.z, scale * x.w * w.w);
-    if constexpr (gated) {
-        const float4 g = z[i];
+    if constexpr (mode == Norm::gated) {
+        const float4 g = extra[i];
         v.x *= ggml_cuda_op_silu_single(g.x);
         v.y *= ggml_cuda_op_silu_single(g.y);
         v.z *= ggml_cuda_op_silu_single(g.z);
@@ -100,11 +109,14 @@ static void dispatch(ggml_backend_cuda_context &ctx, ggml_tensor *dst) {
         prepare_token<<<3 * heads + 1, 32, 0, ctx.stream()>>>(
             src(0), src(1), vec(2), src(3), src(4), src(5),
             static_cast<float *>(dst->data), 1.f / sqrtf(float(width)));
+    } else if (dst->ne[0] == with_residual) {
+        norm_q8<Norm::residual><<<1, hidden / 4, 0, ctx.stream()>>>(
+            vec(0), vec(1), vec(2), static_cast<float4 *>(dst->data));
     } else if (dst->src[2]) {
-        norm_q8<true><<<heads, width / 4, 0, ctx.stream()>>>(
+        norm_q8<Norm::gated><<<heads, width / 4, 0, ctx.stream()>>>(
             vec(0), vec(1), vec(2), static_cast<float4 *>(dst->data));
     } else {
-        norm_q8<false><<<1, hidden / 4, 0, ctx.stream()>>>(
+        norm_q8<Norm::plain><<<1, hidden / 4, 0, ctx.stream()>>>(
             vec(0), vec(1), nullptr, static_cast<float4 *>(dst->data));
     }
 }

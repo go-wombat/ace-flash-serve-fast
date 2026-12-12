@@ -9,6 +9,8 @@ constexpr int gate = 3 * hidden, beta = gate + heads, history = beta + heads;
 constexpr int elements = history + 3 * gate;
 // A 32-value Q8_1 block takes 36 bytes. Keep the F32 view for other consumers.
 constexpr int normalized = hidden + (hidden / 32) * 9;
+// A fused residual follows the Q8 blocks and stays live for the next skip.
+constexpr int with_residual = normalized + hidden;
 
 // Only the CUDA graph emits these nodes. CPU and prefill use the original ops.
 inline void prepare(ggml_tensor *, int, int, void *) {
@@ -28,7 +30,8 @@ inline const void *packed_input(const ggml_tensor *x) {
     const auto *src = x->view_src;
     if (!src || src->op != GGML_OP_CUSTOM || operation(src) != normalize ||
         x->view_offs != 0 || x->type != GGML_TYPE_F32 || !ggml_is_vector(x) ||
-        x->ne[0] != hidden || src->ne[0] != normalized || x->data != src->data)
+        x->ne[0] != hidden || (src->ne[0] != normalized && src->ne[0] != with_residual) ||
+        x->data != src->data)
         return nullptr;
     return static_cast<const float *>(x->data) + hidden;
 }
