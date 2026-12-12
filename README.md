@@ -1,25 +1,58 @@
 ![ace-flash-serve-fast · 3.08× real time in fast · 69% less VRAM in minimal vs ACE startup](docs/banner.png)
 
-Generate full songs locally with [ACE Music V1 Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash). Start with a prompt or your own lyrics and listen as the music streams. Up to 10 minutes of 48 kHz stereo.
+A fast Rust and CUDA engine for [ACE Music V1 Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash) on NVIDIA GPUs.
 
-**Rust + CUDA. One Docker image. No Python at runtime.**
+Full songs from a prompt or your own lyrics. Up to 10 minutes of 48 kHz stereo, streamed as you generate. One Docker image. No Python or PyTorch required at runtime.
 
-## Performance
+**[3.08× real time](#speed) in `fast`. [69% less VRAM](#gpu-memory) in `minimal`.**
 
-On the same RTX PRO 2000, [stock ACE](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash#quick-start) used **11,842 MiB** at startup. `minimal` peaked at **3,642 MiB** for the full three-minute track.
+<img src="docs/vram.svg" width="820" alt="Stock ACE used 11,842 MiB at startup. Peak VRAM for a full song was 44% lower in gpu, 51% lower in fast, 58% lower in balanced and 69% lower in minimal.">
 
-| Profile | Real time | Peak VRAM | VRAM saved | Peak RAM |
+## Speed
+
+All four modes generated the [same three-minute jazz track](#quick-start) on a 70 W RTX PRO 2000 Blackwell. **The WAV files matched byte for byte.**
+
+| | `gpu` | `fast` | `balanced` | `minimal` |
 | --- | ---: | ---: | ---: | ---: |
-| `gpu` (default) | 3.03× | 6,644 MiB | 44% | **771 MiB** |
-| `fast` | **3.08×** | 5,770 MiB | 51% | 1,637 MiB |
-| `balanced` | 3.01× | 4,928 MiB | 58% | 2,510 MiB |
-| `minimal` | 2.91× | **3,642 MiB** | **69%** | 4,215 MiB |
+| Real time | **3.03×** | **3.08×** | **3.01×** | **2.91×** |
+| Music tokens/s | 159 | 162 | 161 | 156 |
+| Peak VRAM | 6,644 MiB | 5,770 MiB | 4,928 MiB | **3,642 MiB** |
+| VRAM saved | 44% | 51% | 58% | **69%** |
+| Peak system RAM | **771 MiB** | 1,637 MiB | 2,510 MiB | 4,215 MiB |
 
-All four profiles produced **byte-for-byte identical WAVs**.
+VRAM savings are relative to the **11,842 MiB** used by [stock ACE](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash#quick-start) at startup on the same GPU.
+
+## GPU memory
+
+Set `memory` in your [batch](#quick-start) to switch modes in the same container. All four run inference on the GPU.
+
+| Mode | When to use it | Weights kept in RAM between stages |
+| --- | --- | --- |
+| `gpu` (default) | Minimize system RAM use. | No weight offload |
+| `fast` | Get the fastest render. | 8 of 24 diffusion layers |
+| `balanced` | Share the GPU with another model. | 16 of 24 diffusion layers |
+| `minimal` | Use the least VRAM. | 20 of 24 diffusion layers, the music model and the audio decoder |
+
+## Supported hardware
+
+**Tested on RTX PRO 2000 Blackwell.** Choose the build target for your GPU below.
+
+| NVIDIA GPU | Architecture | `CUDA_ARCH` |
+| --- | --- | :---: |
+| GeForce RTX 50 series, RTX PRO 2000–6000 Blackwell | Blackwell | `120` |
+| GeForce RTX 40 series, RTX 2000–6000 Ada, L4, L40, L40S | Ada Lovelace | `89` |
+| GeForce RTX 30 series, RTX A2000–A6000, A10, A40 | Ampere | `86` |
+| GeForce RTX 20 series, Quadro RTX, T4 | Turing | `75` |
+| A30, A100 | Ampere | `80` |
+| H100, H200 | Hopper | `90` |
+| B200, GB200 | Blackwell | `100` |
+| B300, GB300 | Blackwell | `103` |
+
+Set `CUDA_ARCH` in the build command. [Find your GPU on NVIDIA’s list](https://developer.nvidia.com/cuda/gpus).
 
 ## Quick start
 
-Use Linux, [Docker with NVIDIA GPU support](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) and a CUDA 13 driver. Set `CUDA_ARCH` for your GPU.
+Use Linux, [Docker with NVIDIA GPU support](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) and a driver compatible with CUDA 13.
 
 <details>
 <summary>One-time setup requirements</summary>
@@ -37,7 +70,7 @@ docker create -i --name ace-flash --gpus all --network none --user "$(id -u):$(i
   ace-flash:local --batch /dev/stdin
 ```
 
-Generate `output/jazz.wav`. Change `memory` to switch profiles on the next run.
+Generate the jazz trio in `output/jazz.wav`.
 
 ```sh
 docker start -ai ace-flash <<'YAML'
@@ -50,7 +83,17 @@ jobs:
 YAML
 ```
 
-Add more songs under `jobs`, each with a fresh filename. For vocals, add `lyrics` and `language`. To choose how many layers stay in RAM, set `ram_layers` (0–24) alongside `memory`.
+## API
+
+Save the YAML above as `jobs.yaml` and run `docker start -ai ace-flash < jobs.yaml`. Add one entry per song under `jobs`. Use a fresh output filename for each song.
+
+| Song field | What it does |
+| --- | --- |
+| `prompt` | Describe the music. |
+| `output` | Choose the WAV filename. |
+| `seconds` | Set the length from 1 to 600 seconds. Default 30. |
+| `seed` | Repeat a generation. Default 42. |
+| `lyrics`, `language` | Add lyrics and a vocal language such as `en`. |
 
 <details>
 <summary>Stream to a local player</summary>
@@ -62,6 +105,13 @@ CUDA_ARCH=120 cargo build --locked --release --features cuda
 ```
 
 </details>
+
+## Options
+
+| Batch setting | CLI flag | Environment | Default | What it does |
+| --- | --- | --- | --- | --- |
+| `memory` | `--memory` | `ACE_MEMORY` | `gpu` | Choose a [memory mode](#gpu-memory). |
+| `ram_layers` | `--ram-layers` | `ACE_RAM_LAYERS` | By mode | Override the number of diffusion layers in RAM (0–24). |
 
 ## License
 
