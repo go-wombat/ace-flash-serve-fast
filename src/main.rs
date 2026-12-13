@@ -13,6 +13,8 @@ use std::{
 mod deshimmer;
 mod export;
 
+const DEFAULT_DESHIMMER: u8 = 100;
+
 #[cfg(feature = "cuda")]
 unsafe extern "C" {
     fn ace_cuda_blocking_wait();
@@ -35,10 +37,10 @@ struct Args {
     /// Keep the decoder's original 32-bit float WAV instead of the ACE 24-bit export
     #[arg(long, conflicts_with = "pcm_stdout")]
     raw: bool,
-    /// Blend in Deshimmer before ACE export (0-100%, off unless requested)
-    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="100", default_value_t=0,
+    /// Deshimmer mix for 24-bit WAV export (default 100%, 0 disables repair)
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="100",
           value_parser=clap::value_parser!(u8).range(0..=100), conflicts_with_all=["raw","pcm_stdout"])]
-    deshimmer: u8,
+    deshimmer: Option<u8>,
     /// Export a saved raw 48 kHz stereo float WAV without loading the models
     #[arg(long, conflicts_with_all = ["batch", "pcm_stdout", "raw", "lyrics_file"])]
     export_wav: Option<PathBuf>,
@@ -93,6 +95,17 @@ struct Job {
 }
 
 impl Job {
+    /// None keeps the original float samples. Some(0) still runs ACE's 24-bit export.
+    fn wav_mix(&self, raw: bool, deshimmer: Option<u8>) -> Result<Option<u8>> {
+        let mix = self.deshimmer.or(deshimmer);
+        ensure!(mix.is_none_or(|v| v <= 100), "deshimmer must be in 0..=100");
+        if self.raw.unwrap_or(raw) {
+            ensure!(mix.unwrap_or(0) == 0, "deshimmer requires 24-bit export");
+            return Ok(None);
+        }
+        Ok(Some(mix.unwrap_or(DEFAULT_DESHIMMER)))
+    }
+
     fn timing(&self, seconds: u32, max_seconds: Option<u32>) -> Result<(u32, u32)> {
         let target = self.seconds.unwrap_or(seconds);
         let limit = self.max_seconds.or(max_seconds).unwrap_or(target);
@@ -135,7 +148,11 @@ fn parent(path: &Path) -> &Path {
 fn main() -> Result<()> {
     let mut args = Args::parse();
     if let Some(input) = &args.export_wav {
-        return export::save(input, &args.output, args.deshimmer);
+        return export::save(
+            input,
+            &args.output,
+            args.deshimmer.unwrap_or(DEFAULT_DESHIMMER),
+        );
     }
     let jobs: Vec<Job> = if let Some(batch) = &args.batch {
         ensure!(
@@ -165,12 +182,7 @@ fn main() -> Result<()> {
     let mut limit = 0;
     for job in jobs {
         let (seconds, max_seconds) = job.timing(args.seconds, args.max_seconds)?;
-        let mix = job.deshimmer.unwrap_or(args.deshimmer);
-        ensure!(mix <= 100, "deshimmer must be in 0..=100");
-        ensure!(
-            mix == 0 || !job.raw.unwrap_or(args.raw),
-            "deshimmer requires 24-bit export"
-        );
+        let mix = job.wav_mix(args.raw || args.pcm_stdout, args.deshimmer)?;
         ensure!(!job.prompt.trim().is_empty(), "empty music prompt");
         if !args.pcm_stdout {
             ensure!(parent(&job.output).is_dir(), "missing output directory");
@@ -181,7 +193,7 @@ fn main() -> Result<()> {
             );
         }
         limit = limit.max(max_seconds);
-        queue.push((job, seconds, max_seconds));
+        queue.push((job, seconds, max_seconds, mix));
     }
     let started = Instant::now();
     // The standalone process owns its CUDA context. Embedders keep their wait policy.
@@ -211,7 +223,7 @@ fn main() -> Result<()> {
         engine.enable_dspark(&args.runtime.join("gguf/dspark.gguf"), mode)?;
     }
     eprintln!("Loaded models in {:.2}s", started.elapsed().as_secs_f64());
-    for (job, seconds, max_seconds) in queue {
+    for (job, seconds, max_seconds, mix) in queue {
         let song = Song {
             prompt: &job.prompt,
             lyrics: job.lyrics.as_deref().unwrap_or(""),
@@ -239,15 +251,11 @@ fn main() -> Result<()> {
                 Ok(())
             })?;
             wav.finalize()?;
-            if job.raw.unwrap_or(args.raw) {
+            if let Some(mix) = mix {
+                export::save(tmp.path(), &job.output, mix)?;
+            } else {
                 tmp.persist_noclobber(&job.output)
                     .context("could not save WAV")?;
-            } else {
-                export::save(
-                    tmp.path(),
-                    &job.output,
-                    job.deshimmer.unwrap_or(args.deshimmer),
-                )?;
             }
             eprintln!("{}", job.output.display());
             stats
@@ -333,24 +341,42 @@ mod tests {
     }
 
     #[test]
-    fn deshimmer_is_opt_in_for_wav_exports() -> Result<()> {
-        assert_eq!(Args::try_parse_from(["ace-flash", "test"])?.deshimmer, 0);
+    fn deshimmer_defaults_to_full_only_for_24_bit_wav() -> Result<()> {
+        let args = Args::try_parse_from(["ace-flash", "test"])?;
+        let batch = read_batch(
+            "- {prompt: rock, output: take.wav}\n\
+             - {prompt: rock, output: off.wav, deshimmer: 0}\n\
+             - {prompt: rock, output: raw.wav, raw: true}\n\
+             - {prompt: rock, output: mix.wav, deshimmer: 75}\n\
+             - {prompt: rock, output: invalid.wav, deshimmer: 101}",
+        )?;
+        let jobs = &batch.jobs;
+        assert_eq!(jobs[0].wav_mix(args.raw, args.deshimmer)?, Some(100));
+        assert_eq!(jobs[0].wav_mix(true, None)?, None);
+        assert_eq!(jobs[0].wav_mix(false, Some(40))?, Some(40));
+        assert_eq!(jobs[1].wav_mix(false, Some(40))?, Some(0));
+        assert_eq!(jobs[2].wav_mix(false, None)?, None);
+        assert!(jobs[2].wav_mix(false, Some(40)).is_err());
+        assert_eq!(jobs[3].wav_mix(false, Some(0))?, Some(75));
+        assert!(jobs[4].wav_mix(false, None).is_err());
         assert_eq!(
             Args::try_parse_from(["ace-flash", "test", "--deshimmer"])?.deshimmer,
-            100
+            Some(100)
+        );
+        assert_eq!(
+            Args::try_parse_from(["ace-flash", "test", "--deshimmer=0"])?.deshimmer,
+            Some(0)
         );
         assert_eq!(
             Args::try_parse_from(["ace-flash", "--export-wav", "take.wav", "--deshimmer=65"])?
                 .deshimmer,
-            65
+            Some(65)
         );
         assert!(Args::try_parse_from(["ace-flash", "test", "--deshimmer=101"]).is_err());
         assert!(Args::try_parse_from(["ace-flash", "test", "--raw", "--deshimmer"]).is_err());
         assert!(
             Args::try_parse_from(["ace-flash", "test", "--pcm-stdout", "--deshimmer"]).is_err()
         );
-        let batch = read_batch("- {prompt: rock, output: take.wav, deshimmer: 75}")?;
-        assert_eq!(batch.jobs[0].deshimmer, Some(75));
         Ok(())
     }
 

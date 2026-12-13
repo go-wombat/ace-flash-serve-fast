@@ -96,27 +96,22 @@ Save the YAML above as `jobs.yaml` and run `docker start -ai ace-flash < jobs.ya
 | `seed` | Repeat a generation. Default 42. |
 | `lyrics`, `language` | Add lyrics and a vocal language such as `en`. |
 | `raw` | Set to `true` to save the original 32-bit float WAV. |
-| `deshimmer` | Blend in high-frequency repair from 0 to 100%. Default 0 (off). |
+| `deshimmer` | Set the repair mix for 24-bit WAVs. Default 100%. Use `0` to turn it off. |
 
 For a three-minute song with room for an outro, use `seconds: 180` and `max_seconds: 240` (CLI `--seconds 180 --max-seconds 240`). The log shows `stop eos` when the model finishes or `stop max_seconds` when it hits the limit.
 
 ### WAV output
 
-By default, songs use [ACE's listening export](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/54cc0996633b726a1d01c7cec9e05816ef9b758e/acemusic/audio_output.py) in Rust. You get 24-bit stereo at 48 kHz, with a −16 LUFS target and 4× oversampled soft clipping.
+By default, [Deshimmer](https://github.com/TheApeMachine/deshimmer) reduces metallic ringing and phase artifacts before [ACE's listening export](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/54cc0996633b726a1d01c7cec9e05816ef9b758e/acemusic/audio_output.py). You get 24-bit stereo at 48 kHz, with a −16 LUFS target and 4× oversampled soft clipping. Both stages run in Rust on the CPU with no extra model weights or GPU memory.
 
-Use `--raw` to keep the original float WAV. Export a saved take without loading the models or generating again.
+Use `deshimmer: 50` for a lighter mix or `deshimmer: 0` for ACE export alone. Raw WAV (`--raw`) and live PCM bypass both stages.
+
+Export a saved raw take without loading the models or generating again.
 
 ```sh
 ./target/release/ace-flash --export-wav take.wav -o song.wav
+./target/release/ace-flash --export-wav take.wav --deshimmer=0 -o ace-only.wav
 ```
-
-For metallic ringing or watery cymbals, try `deshimmer: 50` on a song. The engine runs the shimmer and phase repair stages from [Deshimmer](https://github.com/TheApeMachine/deshimmer/tree/69753c0e933d934618fb8c85d0efbadf3189f92d) in Rust on the CPU before the 24-bit export. No extra weights or GPU memory.
-
-```sh
-./target/release/ace-flash --export-wav take.wav --deshimmer=50 -o repaired.wav
-```
-
-`--deshimmer` alone selects 100%. Raw WAV and live PCM bypass repair.
 
 <details>
 <summary>Stream to a local player</summary>
