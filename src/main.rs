@@ -12,6 +12,7 @@ use std::{
 
 mod deshimmer;
 mod export;
+mod lyrics;
 
 const DEFAULT_DESHIMMER: u8 = 100;
 
@@ -27,7 +28,7 @@ unsafe extern "C" {
 )]
 struct Args {
     /// Description of the music
-    #[arg(required_unless_present_any = ["batch", "export_wav"], conflicts_with_all = ["batch", "export_wav"])]
+    #[arg(required_unless_present_any = ["batch", "export_wav", "check_lyrics"], conflicts_with_all = ["batch", "export_wav"])]
     prompt: Option<String>,
     /// YAML list of songs or a mapping with memory settings and jobs
     #[arg(long)]
@@ -47,9 +48,15 @@ struct Args {
     /// Optional UTF-8 lyrics
     #[arg(long)]
     lyrics_file: Option<PathBuf>,
-    /// DiT language code for vocals (e.g. en); otherwise use the model's plan
+    /// Preview prepared lyrics and estimated Ukrainian syllable counts without loading models
+    #[arg(long, conflicts_with_all = ["export_wav", "pcm_stdout"])]
+    check_lyrics: bool,
+    /// Vocal language for both the music plan and DiT (e.g. uk)
     #[arg(long)]
     language: Option<String>,
+    /// Compose melody and chords before audio. Save the score next to the WAV
+    #[arg(long, conflicts_with = "export_wav")]
+    abc: bool,
     /// Target length in the song plan
     #[arg(long,default_value_t=30,value_parser=clap::value_parser!(u32).range(1..=600))]
     seconds: u32,
@@ -88,7 +95,10 @@ struct Job {
     raw: Option<bool>,
     deshimmer: Option<u8>,
     lyrics: Option<String>,
+    #[serde(default)]
+    pronunciation: lyrics::Dictionary,
     language: Option<String>,
+    abc: Option<bool>,
     seconds: Option<u32>,
     max_seconds: Option<u32>,
     seed: Option<u64>,
@@ -120,6 +130,8 @@ impl Job {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Batch {
+    #[serde(default)]
+    check_lyrics: bool,
     dspark: Option<DSpark>,
     memory: Option<Memory>,
     ram_layers: Option<u8>,
@@ -130,6 +142,7 @@ fn read_batch(input: &str) -> Result<Batch> {
     let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(input)?;
     if value.is_sequence() {
         return Ok(Batch {
+            check_lyrics: false,
             dspark: None,
             memory: None,
             ram_layers: None,
@@ -160,18 +173,21 @@ fn main() -> Result<()> {
             "specify lyrics per song in batch mode"
         );
         let batch = read_batch(&fs::read_to_string(batch)?)?;
+        args.check_lyrics |= batch.check_lyrics;
         args.dspark = batch.dspark.or(args.dspark);
         args.memory = batch.memory.unwrap_or(args.memory);
         args.ram_layers = batch.ram_layers.or(args.ram_layers);
         batch.jobs
     } else {
         vec![Job {
-            prompt: args.prompt.unwrap(),
+            prompt: args.prompt.unwrap_or_default(),
             output: args.output,
             raw: None,
             deshimmer: None,
             lyrics: args.lyrics_file.map(fs::read_to_string).transpose()?,
+            pronunciation: Default::default(),
             language: None,
+            abc: None,
             seconds: None,
             max_seconds: None,
             seed: None,
@@ -180,20 +196,49 @@ fn main() -> Result<()> {
     ensure!(!jobs.is_empty(), "empty batch");
     let mut queue = Vec::with_capacity(jobs.len());
     let mut limit = 0;
-    for job in jobs {
+    let mut paths = std::collections::HashSet::new();
+    for mut job in jobs {
+        if !job.pronunciation.is_empty() || args.check_lyrics {
+            let text = job
+                .lyrics
+                .as_mut()
+                .filter(|s| !s.trim().is_empty())
+                .context("provide lyrics for pronunciation or preview")?;
+            if !job.pronunciation.is_empty() {
+                *text = lyrics::prepare(text, &job.pronunciation)?;
+            }
+            if args.check_lyrics {
+                let language = job.language.as_deref().or(args.language.as_deref());
+                eprintln!("{}", job.output.display());
+                lyrics::preview(text, language, io::stdout().lock())?;
+                continue;
+            }
+        }
         let (seconds, max_seconds) = job.timing(args.seconds, args.max_seconds)?;
         let mix = job.wav_mix(args.raw || args.pcm_stdout, args.deshimmer)?;
+        let abc = job.abc.unwrap_or(args.abc);
         ensure!(!job.prompt.trim().is_empty(), "empty music prompt");
         if !args.pcm_stdout {
             ensure!(parent(&job.output).is_dir(), "missing output directory");
-            ensure!(
-                !job.output.exists(),
-                "output already exists: {}",
-                job.output.display()
-            );
+            let score = abc.then(|| job.output.with_extension("abc"));
+            for path in std::iter::once(&job.output).chain(score.iter()) {
+                ensure!(
+                    !path.try_exists()?,
+                    "output already exists: {}",
+                    path.display()
+                );
+                ensure!(
+                    paths.insert(path.clone()),
+                    "duplicate output: {}",
+                    path.display()
+                );
+            }
         }
         limit = limit.max(max_seconds);
-        queue.push((job, seconds, max_seconds, mix));
+        queue.push((job, seconds, max_seconds, mix, abc));
+    }
+    if args.check_lyrics {
+        return Ok(());
     }
     let started = Instant::now();
     // The standalone process owns its CUDA context. Embedders keep their wait policy.
@@ -223,7 +268,7 @@ fn main() -> Result<()> {
         engine.enable_dspark(&args.runtime.join("gguf/dspark.gguf"), mode)?;
     }
     eprintln!("Loaded models in {:.2}s", started.elapsed().as_secs_f64());
-    for (job, seconds, max_seconds, mix) in queue {
+    for (job, seconds, max_seconds, mix, abc) in queue {
         let song = Song {
             prompt: &job.prompt,
             lyrics: job.lyrics.as_deref().unwrap_or(""),
@@ -234,7 +279,7 @@ fn main() -> Result<()> {
         };
         let stats = if args.pcm_stdout {
             let mut out = BufWriter::new(io::stdout().lock());
-            engine.generate_with_limit(song, max_seconds, |pcm| {
+            engine.generate_with_options(song, max_seconds, abc, |pcm| {
                 for &s in pcm {
                     out.write_all(&s.to_le_bytes())?;
                 }
@@ -244,7 +289,7 @@ fn main() -> Result<()> {
         } else {
             let mut tmp = tempfile::NamedTempFile::new_in(parent(&job.output))?;
             let mut wav = WavWriter::new(BufWriter::new(tmp.as_file_mut()), export::RAW)?;
-            let stats = engine.generate_with_limit(song, max_seconds, |pcm| {
+            let stats = engine.generate_with_options(song, max_seconds, abc, |pcm| {
                 for &s in pcm {
                     wav.write_sample(s)?;
                 }
@@ -257,9 +302,22 @@ fn main() -> Result<()> {
                 tmp.persist_noclobber(&job.output)
                     .context("could not save WAV")?;
             }
+            if let Some(score) = &stats.score {
+                let path = job.output.with_extension("abc");
+                writeln!(fs::File::create_new(&path)?, "{score}")?;
+                eprintln!("{}", path.display());
+            }
             eprintln!("{}", job.output.display());
             stats
         };
+        eprintln!("Vocal language {} | plan + DiT", stats.language);
+        if let Some(score) = &stats.score {
+            eprintln!(
+                "ABC | {} bytes | {:.2}s",
+                score.len(),
+                stats.scoring.as_secs_f64()
+            );
+        }
         let duration = stats.frames as f64 / 25.;
         let reason = match stats.stop_reason {
             StopReason::EndToken => "eos",
@@ -325,6 +383,23 @@ mod tests {
         assert_eq!(batch.jobs[2].timing(30, None)?, (50, 50));
         assert!(batch.jobs[2].timing(30, Some(49)).is_err());
         assert!(batch.jobs[0].timing(180, Some(601)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn score_is_opt_in_for_cli_and_batch() -> Result<()> {
+        assert!(!Args::try_parse_from(["ace-flash", "rock"])?.abc);
+        assert!(Args::try_parse_from(["ace-flash", "rock", "--abc"])?.abc);
+        let jobs = read_batch(
+            "- {prompt: rock, output: a.wav, abc: true, language: uk}\n\
+             - {prompt: jazz, output: b.wav, abc: false}\n\
+             - {prompt: jazz, output: c.wav}",
+        )?
+        .jobs;
+        assert_eq!(jobs[0].abc, Some(true));
+        assert_eq!(jobs[0].language.as_deref(), Some("uk"));
+        assert_eq!(jobs[1].abc, Some(false));
+        assert_eq!(jobs[2].abc, None);
         Ok(())
     }
 

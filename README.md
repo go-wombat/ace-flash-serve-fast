@@ -94,11 +94,34 @@ Save the YAML above as `jobs.yaml` and run `docker start -ai ace-flash < jobs.ya
 | `seconds` | Set the target song length from 1 to 600 seconds. Default 30. |
 | `max_seconds` | Let the song finish up to this limit. Defaults to `seconds`, up to 600. |
 | `seed` | Repeat a generation. Default 42. |
-| `lyrics`, `language` | Add lyrics and a vocal language such as `en`. |
+| `lyrics`, `language` | Add lyrics and use the same vocal language (e.g. `uk`) for the music plan and DiT. |
+| `abc` | Set to `true` to compose melody and chords before generating audio. Saves `song.abc` alongside `song.wav`. Off by default. |
+| `pronunciation` | Spell out numbers, abbreviations or tricky phrases in this song. Both stages receive the same text. |
 | `raw` | Set to `true` to save the original 32-bit float WAV. |
 | `deshimmer` | Set the repair mix for 24-bit WAVs. Default 100%. Use `0` to turn it off. |
 
 For a three-minute song with room for an outro, use `seconds: 180` and `max_seconds: 240` (CLI `--seconds 180 --max-seconds 240`). The log shows `stop eos` when the model finishes or `stop max_seconds` when it hits the limit.
+
+Use `--abc --lyrics-file lyrics.txt --language uk` on the CLI. Switching ABC on can change the arrangement even with the same seed.
+
+### Preview lyrics
+
+Set `check_lyrics: true` above `jobs` to preview the words without loading any weights. For `language: uk`, the preview also estimates syllables per line. Remove `check_lyrics` to render.
+
+```yaml
+check_lyrics: true
+jobs:
+  - prompt: Acoustic rock with a warm lead vocal
+    output: midnight.wav
+    language: en
+    abc: true
+    pronunciation: {"2 AM": "two in the morning", "NYC": "New York City"}
+    lyrics: |
+      [Verse 1]
+      It's 2 AM in NYC.
+```
+
+Matches are case-sensitive. The longest whole phrase wins, section tags stay intact, and replacements run once. Use `--check-lyrics --language uk --lyrics-file lyrics.txt` to check a local file.
 
 ### WAV output
 

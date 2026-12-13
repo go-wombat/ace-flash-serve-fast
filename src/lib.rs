@@ -70,6 +70,10 @@ pub enum StopReason {
 pub struct Stats {
     pub frames: usize,
     pub stop_reason: StopReason,
+    pub language: String,
+    /// Generated notation, without the model's wrapper tags.
+    pub score: Option<String>,
+    pub scoring: Duration,
     pub elapsed: Duration,
     pub first_pcm: Duration,
     pub planning: Duration,
@@ -138,6 +142,17 @@ impl Engine {
         &mut self,
         song: Song<'_>,
         max_seconds: u32,
+        output: impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<Stats> {
+        self.generate_with_options(song, max_seconds, false, output)
+    }
+
+    /// Generate an optional ABC melody and harmony before sampling music.
+    pub fn generate_with_options(
+        &mut self,
+        song: Song<'_>,
+        max_seconds: u32,
+        abc: bool,
         mut output: impl FnMut(&[f32]) -> Result<()>,
     ) -> Result<Stats> {
         ensure!(self.usable, "reopen engine after an interrupted generation");
@@ -149,7 +164,7 @@ impl Engine {
         );
         ensure!((1..=64).contains(&song.steps), "solver steps must be 1..64");
         let start = Instant::now();
-        let chat = prompt::chat(song.prompt, song.lyrics);
+        let chat = prompt::chat(song.prompt, song.lyrics, abc);
         let chat_ids = self.lm.encode(&chat)?;
         let mut plan = None;
         let mut last_error = None;
@@ -174,12 +189,27 @@ impl Engine {
                 Err(e) => last_error = Some(e),
             }
         }
-        let plan = plan
+        let mut plan = plan
             .ok_or_else(|| last_error.unwrap())
             .context("music planning failed")?;
         let planning = start.elapsed();
+        let budget = max_seconds as usize * 25;
+        let mut scoring = Duration::ZERO;
+        let score = if abc {
+            let started = Instant::now();
+            plan.prefix.push_str("\n<abc>\n");
+            let input = self.lm.encode(&plan.prefix)?;
+            let score = self.lm.score(&input, song.seed, budget)?;
+            plan.prefix.push_str(&score);
+            plan.prefix.push_str("\n</abc>");
+            scoring = started.elapsed();
+            Some(score)
+        } else {
+            None
+        };
+        plan.prefix.push_str("\n\n");
         let condition_start = Instant::now();
-        let prefix = self.lm.encode(&plan.music_prefix)?;
+        let prefix = self.lm.encode(&plan.prefix)?;
         let mut caption = self.lm.encode(&plan.prompt)?;
         let mut lyric = self.lm.encode(&plan.lyric)?;
         caption.truncate(512);
@@ -210,7 +240,6 @@ impl Engine {
             decoder += time.elapsed();
             Ok(())
         };
-        let budget = max_seconds as usize * 25;
         let mut frames = 0;
         // An interrupted generation may leave the recurrent state ahead of the published audio.
         self.usable = false;
@@ -242,6 +271,9 @@ impl Engine {
         Ok(Stats {
             frames,
             stop_reason,
+            language: plan.language,
+            score,
+            scoring,
             elapsed: start.elapsed(),
             first_pcm: first.context("no PCM produced")?,
             planning,

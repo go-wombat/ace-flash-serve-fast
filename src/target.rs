@@ -522,7 +522,7 @@ mod tests {
     fn released_target_matches_text_and_music() -> Result<()> {
         let dir = Path::new(".runtime/gguf");
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
-        let prompt = crate::prompt::chat("An acoustic guitar waltz", "");
+        let prompt = crate::prompt::chat("An acoustic guitar waltz", "", false);
         let prompt: Vec<i32> = tokenizer
             .encode(prompt, false)
             .unwrap()

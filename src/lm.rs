@@ -4,6 +4,15 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::path::{Path, PathBuf};
 use tokenizers::Tokenizer;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Plan,
+    Score,
+    Music,
+}
+
+const SCORE_END: &str = "</abc>";
+
 pub struct Lm {
     target: Target,
     draft: Option<(DSpark, PathBuf)>,
@@ -68,27 +77,31 @@ impl Lm {
         prefix: &[i32],
         limit: usize,
         seed: u64,
-        music: bool,
+        stage: Stage,
         mut emit: impl FnMut(i32, &mut Target) -> Result<()>,
     ) -> Result<Option<i32>> {
         ensure!(
             !prefix.is_empty() && prefix.len() + limit <= self.context,
             "prompt exceeds context"
         );
-        let start = if music {
-            self.eos.min(self.end).min(self.first)
-        } else {
-            0
+        let music = stage == Stage::Music;
+        // ACE's score uses ordinary text only, including the multi-token closing tag.
+        let (start, end, top_k, top_p, temperature, penalty, window) = match stage {
+            Stage::Plan => (0, self.first - 1, 30, 0.9, 1.0, 1.0, 0),
+            Stage::Score => (0, self.eos - 1, 30, 0.9, 0.7, 1.005, 100),
+            Stage::Music => (
+                self.eos.min(self.end).min(self.first),
+                self.last,
+                100,
+                0.95,
+                1.0,
+                1.2,
+                50,
+            ),
         };
-        let end = if music { self.last } else { self.first - 1 };
         let count = end - start + 1;
-        // Repetition can only lower a logit. At most 50 distinct penalized IDs
-        // plus the non-music gap can fall out of the original top candidates.
-        let keep = if music {
-            100 + 50 + self.first - start
-        } else {
-            30
-        };
+        // Keep enough candidates for every penalized ID and the non-music gap.
+        let keep = (top_k + window) as i32 + if music { self.first - start } else { 0 };
         if !prefix.starts_with(&self.target.prefix) || prefix.len() == self.target.prefix.len() {
             self.target.reset();
         }
@@ -113,17 +126,19 @@ impl Lm {
                     continue;
                 }
                 let mut score = score;
-                if music {
-                    for &prev in history.iter().rev().take(50) {
-                        if id == prev {
-                            score = if score < 0. { score * 1.2 } else { score / 1.2 };
-                        }
+                for &prev in history.iter().rev().take(window) {
+                    if id == prev {
+                        score = if score < 0. {
+                            score * penalty
+                        } else {
+                            score / penalty
+                        };
                     }
                 }
                 candidates.push((id, score));
             }
             ensure!(!candidates.is_empty(), "no finite LM logits");
-            let k = candidates.len().min(if music { 100 } else { 30 });
+            let k = candidates.len().min(top_k);
             let by_logit = |a: &(i32, f32), b: &(i32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
             if k < candidates.len() {
                 candidates.select_nth_unstable_by(k, by_logit);
@@ -133,10 +148,10 @@ impl Lm {
             let max = candidates[0].1;
             let mut sum = 0.;
             for (_, v) in &mut candidates {
-                *v = (*v - max).exp();
+                *v = ((*v - max) / temperature).exp();
                 sum += *v;
             }
-            let cutoff = sum * if music { 0.95 } else { 0.9 };
+            let cutoff = sum * top_p;
             let mut mass = 0.;
             let mut nucleus = 0;
             for &(_, v) in &candidates {
@@ -172,7 +187,7 @@ impl Lm {
             let from = history.len();
             for row in 0..rows {
                 let id = sample_row(&self.target, row, &history)?;
-                if id == self.eos || id == self.end || (!music && id == self.think) {
+                if id == self.eos || id == self.end || (stage == Stage::Plan && id == self.think) {
                     stop = Some(id);
                     break;
                 }
@@ -206,6 +221,18 @@ impl Lm {
             if stop.is_some() || history.len() == limit {
                 break;
             }
+            if stage == Stage::Score {
+                // A byte-level token may contain only part of the closing tag,
+                // or the closing bracket followed by newlines.
+                let mut tail = [0u32; SCORE_END.len()];
+                let n = history.len().min(tail.len());
+                for (out, &id) in tail.iter_mut().zip(&history[history.len() - n..]) {
+                    *out = id as u32;
+                }
+                if self.decode(&tail[..n])?.contains(SCORE_END) {
+                    break;
+                }
+            }
             block[0] = *history.last().unwrap();
             let remaining = limit - history.len();
             let in_bucket = 256 - self.target.prefix.len() % 256;
@@ -236,7 +263,7 @@ impl Lm {
             self.target.enable_dspark(path)?;
         }
         let mut ids = Vec::new();
-        let stop = self.sample(prefix, 1024, seed, false, |id, _| {
+        let stop = self.sample(prefix, 1024, seed, Stage::Plan, |id, _| {
             ids.push(id as u32);
             Ok(())
         })?;
@@ -245,9 +272,29 @@ impl Lm {
             "plan did not terminate with its expected marker"
         );
         ids.push(self.think as u32);
+        self.decode(&ids)
+    }
+
+    fn decode(&self, ids: &[u32]) -> Result<String> {
         self.tokenizer
-            .decode(&ids, false)
+            .decode(ids, false)
             .map_err(|e| anyhow!("{e}"))
+    }
+
+    pub fn score(&mut self, prefix: &[i32], seed: u64, budget: usize) -> Result<String> {
+        // Leave the entire music budget and room to close and re-encode the score.
+        let limit = self
+            .context
+            .saturating_sub(prefix.len() + budget + 8)
+            .min(8192);
+        ensure!(limit > 0, "no context left for an ABC score");
+        let mut ids = Vec::new();
+        self.sample(prefix, limit, seed, Stage::Score, |id, _| {
+            ids.push(id as u32);
+            Ok(())
+        })?;
+        let text = self.decode(&ids)?;
+        crate::prompt::finish_score(&text)
     }
     pub fn music(
         &mut self,
@@ -257,7 +304,7 @@ impl Lm {
         mut emit: impl FnMut(i32, &mut Target) -> Result<()>,
     ) -> Result<StopReason> {
         let first = self.first;
-        let stop = self.sample(prefix, limit, seed, true, |id, target| {
+        let stop = self.sample(prefix, limit, seed, Stage::Music, |id, target| {
             emit(id - first, target)
         })?;
         Ok(if stop.is_some() {
