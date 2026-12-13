@@ -46,12 +46,10 @@
          }
      }
 -    t->norm = load(name + ".norm");
--}
--
--static void dit_load(Dit * m, const char * path, const char * expected_refiner = NULL) {
 +    t->norm = gf_load_tensor(resident, m->file, name + ".norm");
-+}
-+
+ }
+
+-static void dit_load(Dit * m, const char * path, const char * expected_refiner = NULL) {
 +static void dit_load(Dit * m, const char * path, const char * expected_refiner = NULL,
 +                     WeightCtx * parked = nullptr, size_t ram_layers = 0) {
      m->file = {};
@@ -69,7 +67,7 @@
      auto load = [&](const char * key) {
          return gf_load_tensor(&m->weights, m->file, key);
      };
-@@ -320,15 +324,24 @@
+@@ -320,32 +324,52 @@
      // weight per channel; this needs no transposed copy of the sequence.
      struct ggml_tensor * qkv      = ggml_mul_mat(ctx, l.qkv, x);  // [2 * key + value, S]
      const int64_t        channels = qkv->ne[0];
@@ -82,10 +80,32 @@
 -        mixed                        = mixed ? ggml_add(ctx, mixed, shifted) : shifted;
 -    }
 -    mixed = ggml_silu(ctx, mixed);
-+    struct ggml_tensor * mixed;
-+    if (&t == &m->backbone && t.taps == 4 && qkv->type == GGML_TYPE_F32 && l.conv->type == GGML_TYPE_F32 &&
-+        ggml_is_contiguous(qkv) && ggml_is_contiguous(l.conv) && l.conv->ne[0] == channels && l.conv->ne[1] == 4 &&
-+        S <= 65535 * 8 && ggml_nelements(qkv) <= INT32_MAX && channels <= INT32_MAX / 4) {
+-
+-    // Queries and keys are scaled to unit length per head: x * rsqrt(sum(x * x) + 1e-6). The
+-    // lengths are taken over all heads at once (the value heads' are not used), which keeps
+-    // the tensor in one piece.
+-    const int64_t        heads = channels / D;
+-    struct ggml_tensor * split = ggml_reshape_3d(ctx, mixed, D, heads, S);
+-    struct ggml_tensor * length =
+-        ggml_sqrt(ctx, ggml_scale_bias(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, split)), 1.0f, 1e-6f));
+-    struct ggml_tensor * unit = ggml_div(ctx, split, length);
+-    const size_t         nb = mixed->nb[0], row = mixed->nb[1];
++    const bool backbone_conv = &t == &m->backbone && t.taps == 4 && qkv->type == GGML_TYPE_F32 &&
++        l.conv->type == GGML_TYPE_F32 && ggml_is_contiguous(qkv) && ggml_is_contiguous(l.conv) &&
++        l.conv->ne[0] == channels && l.conv->ne[1] == 4 &&
++        S <= 65535 * 8 && ggml_nelements(qkv) <= INT32_MAX && channels <= INT32_MAX / 4;
++    const bool fused = backbone_conv && D == 128 && H == 16 && channels == 3 * key && S >= 64 && S <= INT32_MAX / 8192 &&
++        x->type == GGML_TYPE_F32 && x->ne[0] == key && ggml_is_matrix(x) && ggml_is_contiguous(x) &&
++        l.qkv->type == GGML_TYPE_F16 && ggml_is_matrix(l.qkv) && ggml_is_contiguous(l.qkv) &&
++        !std::getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") && ace_sm120();
++    ggml_tensor * mixed;
++    if (fused) {
++        // Store normalized Q/K, unscaled V, then an optional separate slab
++        // of pre-normalization queries for the audio refiner.
++        ggml_tensor * inputs[] = { x, l.qkv, l.conv };
++        mixed = ggml_custom_4d(ctx, GGML_TYPE_F32, channels + (query ? key : 0), S, 1, 1,
++                               inputs, 3, ace_dit_qkv, 1, nullptr);
++    } else if (backbone_conv) {
 +        ggml_tensor * inputs[] = { qkv, l.conv };
 +        mixed = ggml_custom_4d(ctx, GGML_TYPE_F32, channels, S, 1, 1, inputs, 2,
 +                               ace_dit_conv_cpu, GGML_N_TASKS_MAX, nullptr);
@@ -100,6 +120,38 @@
 +        }
 +        mixed = ggml_silu(ctx, mixed);
 +    }
++
++    ggml_tensor * unit = mixed;
++    if (!fused) {
++        const int64_t heads = channels / D;
++        auto * split = ggml_reshape_3d(ctx, mixed, D, heads, S);
++        auto * length = ggml_sqrt(ctx, ggml_scale_bias(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, split)), 1.0f, 1e-6f));
++        unit = ggml_div(ctx, split, length);
++    }
++    const size_t nb = mixed->nb[0], row = channels * nb;
+     struct ggml_tensor * q = ggml_view_4d(ctx, unit, D, H, S, 1, D * nb, row, row * S, 0);
+     struct ggml_tensor * k = ggml_view_4d(ctx, unit, D, H, S, 1, D * nb, row, row * S, key * nb);
+     struct ggml_tensor * v = ggml_view_4d(ctx, mixed, D, H, S, 1, D * nb, row, row * S, 2 * key * nb);
 
-     // Queries and keys are scaled to unit length per head: x * rsqrt(sum(x * x) + 1e-6). The
-     // lengths are taken over all heads at once (the value heads' are not used), which keeps
+     if (query) {
+         // The message branch reads the post-SiLU query before the recurrence normalizes it.
+-        *query = ggml_view_2d(ctx, mixed, key, S, row, 0);
++        *query = ggml_view_2d(ctx, mixed, key, S, fused ? key * nb : row, fused ? row * S : 0);
+     }
+
+     // Per head and token: the log of the state's decay and the write strength.
+@@ -359,6 +383,14 @@
+     struct ggml_tensor * out  = ggml_reshape_3d(ctx, ggml_view_2d(ctx, scan, D * H, S, scan->nb[1], 0), D, H, S);
+
+     // RMS norm per head, then the SiLU gate of a separate projection.
++    if (fused && t.eps == 1.e-6f && ggml_is_contiguous(out) &&
++        l.gdn_norm->type == GGML_TYPE_F32 && ggml_is_contiguous(l.gdn_norm) && ggml_nelements(l.gdn_norm) == D &&
++        l.z->type == GGML_TYPE_F16 && l.z->ne[0] == key && l.z->ne[1] == key && ggml_is_matrix(l.z) &&
++        l.out->type == GGML_TYPE_F16 && ggml_are_same_shape(l.z, l.out) &&
++        ggml_is_contiguous(l.z) && ggml_is_contiguous(l.out)) {
++        ggml_tensor * inputs[] = { out, x, l.z, l.gdn_norm, l.out };
++        return ggml_custom_4d(ctx, GGML_TYPE_F32, key, S, 1, 1, inputs, 5, ace_dit_gate, 1, nullptr);
++    }
+     out                       = ggml_mul(ctx, ggml_rms_norm(ctx, out, t.eps), l.gdn_norm);
+     struct ggml_tensor * gate = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, l.z, x), D, H, S);
+     out                       = ggml_mul(ctx, out, ggml_silu(ctx, gate));

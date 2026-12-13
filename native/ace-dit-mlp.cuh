@@ -1,5 +1,5 @@
 #pragma once
-#include "convert.cuh"
+#include "ace-dit-gemm.cuh"
 #include "unary.cuh"
 #include <cstdlib>
 #include <cstring>
@@ -47,24 +47,17 @@ static bool ace_dit_mlp(ggml_backend_cuda_context &ctx, ggml_cgraph *graph, int 
     // Keep the original three GEMM shapes and reduction orders. Both projection
     // buffers are simultaneously live at the GLU, with room for twice as many halves.
     const int tokens = x->ne[1];
-    auto project = [&](const ggml_tensor *weight, const void *input, void *output) {
-        const int in = weight->ne[0], out = weight->ne[1];
-        const half one = 1.0f, zero = 0.0f;
-        CUBLAS_CHECK(cublasGemmEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
-            out, tokens, in, &one, weight->data, CUDA_R_16F, in, input, CUDA_R_16F, in,
-            &zero, output, CUDA_R_16F, out, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    };
     ggml_cuda_pool_alloc<half> packed(ctx.pool(), ggml_nelements(x));
     ggml_get_to_fp16_cuda(GGML_TYPE_F32)(x->data, packed.get(), ggml_nelements(x), ctx.stream());
-    project(gate->src[0], packed.get(), gate->data);
-    project(up->src[0], packed.get(), up->data);
+    ace_dit_project(ctx, gate->src[0], packed.get(), gate->data, tokens);
+    ace_dit_project(ctx, up->src[0], packed.get(), up->data, tokens);
 
     const int pairs = ggml_nelements(gate) / 2;
     constexpr int threads = 256;
     ace_dit_swiglu<<<(pairs + threads - 1) / threads, threads, 0, ctx.stream()>>>(
         static_cast<half2 *>(gate->data), static_cast<const half2 *>(up->data), pairs);
     CUDA_CHECK(cudaGetLastError());
-    project(down->src[0], gate->data, packed.get());
+    ace_dit_project(ctx, down->src[0], gate->data, packed.get(), tokens);
     ggml_get_to_fp32_cuda(GGML_TYPE_F16)(packed.get(), static_cast<float *>(down->data),
                                         ggml_nelements(down), ctx.stream());
     return true;
