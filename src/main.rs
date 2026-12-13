@@ -1,4 +1,4 @@
-use ace_flash::{DSpark, Engine, Memory, Song};
+use ace_flash::{DSpark, Engine, Memory, Song, StopReason};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use hound::WavWriter;
@@ -48,9 +48,12 @@ struct Args {
     /// DiT language code for vocals (e.g. en); otherwise use the model's plan
     #[arg(long)]
     language: Option<String>,
-    /// Requested maximum audio length in seconds
+    /// Target length in the song plan
     #[arg(long,default_value_t=30,value_parser=clap::value_parser!(u32).range(1..=600))]
     seconds: u32,
+    /// Hard stop in seconds. Set above --seconds to allow a natural ending
+    #[arg(long, value_parser=clap::value_parser!(u32).range(1..=600))]
+    max_seconds: Option<u32>,
     #[arg(long, default_value_t = 42)]
     seed: u64,
     /// Number of recurrent LM passes per token
@@ -85,7 +88,20 @@ struct Job {
     lyrics: Option<String>,
     language: Option<String>,
     seconds: Option<u32>,
+    max_seconds: Option<u32>,
     seed: Option<u64>,
+}
+
+impl Job {
+    fn timing(&self, seconds: u32, max_seconds: Option<u32>) -> Result<(u32, u32)> {
+        let target = self.seconds.unwrap_or(seconds);
+        let limit = self.max_seconds.or(max_seconds).unwrap_or(target);
+        ensure!(
+            (1..=600).contains(&target) && (target..=600).contains(&limit),
+            "expected 1 <= seconds <= max_seconds <= 600, got {target} and {limit}"
+        );
+        Ok((target, limit))
+    }
 }
 
 #[derive(Deserialize)]
@@ -121,7 +137,7 @@ fn main() -> Result<()> {
     if let Some(input) = &args.export_wav {
         return export::save(input, &args.output, args.deshimmer);
     }
-    let mut jobs: Vec<Job> = if let Some(batch) = &args.batch {
+    let jobs: Vec<Job> = if let Some(batch) = &args.batch {
         ensure!(
             args.lyrics_file.is_none(),
             "specify lyrics per song in batch mode"
@@ -140,22 +156,22 @@ fn main() -> Result<()> {
             lyrics: args.lyrics_file.map(fs::read_to_string).transpose()?,
             language: None,
             seconds: None,
+            max_seconds: None,
             seed: None,
         }]
     };
     ensure!(!jobs.is_empty(), "empty batch");
-    for job in &jobs {
+    let mut queue = Vec::with_capacity(jobs.len());
+    let mut limit = 0;
+    for job in jobs {
+        let (seconds, max_seconds) = job.timing(args.seconds, args.max_seconds)?;
         let mix = job.deshimmer.unwrap_or(args.deshimmer);
         ensure!(mix <= 100, "deshimmer must be in 0..=100");
         ensure!(
             mix == 0 || !job.raw.unwrap_or(args.raw),
             "deshimmer requires 24-bit export"
         );
-        ensure!(
-            !job.prompt.trim().is_empty()
-                && (1..=600).contains(&job.seconds.unwrap_or(args.seconds)),
-            "invalid prompt or length"
-        );
+        ensure!(!job.prompt.trim().is_empty(), "empty music prompt");
         if !args.pcm_stdout {
             ensure!(parent(&job.output).is_dir(), "missing output directory");
             ensure!(
@@ -164,6 +180,8 @@ fn main() -> Result<()> {
                 job.output.display()
             );
         }
+        limit = limit.max(max_seconds);
+        queue.push((job, seconds, max_seconds));
     }
     let started = Instant::now();
     // The standalone process owns its CUDA context. Embedders keep their wait policy.
@@ -172,11 +190,6 @@ fn main() -> Result<()> {
         ace_cuda_blocking_wait();
     }
 
-    let limit = jobs
-        .iter()
-        .map(|j| j.seconds.unwrap_or(args.seconds))
-        .max()
-        .unwrap();
     eprintln!(
         "Memory {:?} | DiT {}/24 layers in RAM | LM and decoder {}",
         args.memory,
@@ -198,18 +211,18 @@ fn main() -> Result<()> {
         engine.enable_dspark(&args.runtime.join("gguf/dspark.gguf"), mode)?;
     }
     eprintln!("Loaded models in {:.2}s", started.elapsed().as_secs_f64());
-    for job in jobs.drain(..) {
+    for (job, seconds, max_seconds) in queue {
         let song = Song {
             prompt: &job.prompt,
             lyrics: job.lyrics.as_deref().unwrap_or(""),
-            seconds: job.seconds.unwrap_or(args.seconds),
+            seconds,
             seed: job.seed.unwrap_or(args.seed),
             language: job.language.as_deref().or(args.language.as_deref()),
             steps: args.steps.into(),
         };
         let stats = if args.pcm_stdout {
             let mut out = BufWriter::new(io::stdout().lock());
-            engine.generate(song, |pcm| {
+            engine.generate_with_limit(song, max_seconds, |pcm| {
                 for &s in pcm {
                     out.write_all(&s.to_le_bytes())?;
                 }
@@ -219,7 +232,7 @@ fn main() -> Result<()> {
         } else {
             let mut tmp = tempfile::NamedTempFile::new_in(parent(&job.output))?;
             let mut wav = WavWriter::new(BufWriter::new(tmp.as_file_mut()), export::RAW)?;
-            let stats = engine.generate(song, |pcm| {
+            let stats = engine.generate_with_limit(song, max_seconds, |pcm| {
                 for &s in pcm {
                     wav.write_sample(s)?;
                 }
@@ -240,6 +253,11 @@ fn main() -> Result<()> {
             stats
         };
         let duration = stats.frames as f64 / 25.;
+        let reason = match stats.stop_reason {
+            StopReason::EndToken => "eos",
+            StopReason::MaxSeconds => "max_seconds",
+        };
+        eprintln!("Target {seconds}s | limit {max_seconds}s | stop {reason}");
         eprintln!(
             "{duration:.2}s audio | {:.2}s generation | {:.2}x realtime | first PCM {:.2}s | music LM {:.1} tok/s | plan {:.2}s | condition {:.2}s | DiT {:.2}s | codec {:.2}s",
             stats.elapsed.as_secs_f64(),
@@ -275,6 +293,30 @@ mod tests {
         assert_eq!(configured.jobs[0].prompt, "jazz");
         assert!(read_batch(&format!("memory: typo\njobs:\n{list}")).is_err());
         assert!(read_batch(&format!("ram_layer: 8\njobs:\n{list}")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn song_target_and_ceiling_are_independent() -> Result<()> {
+        let args = Args::try_parse_from([
+            "ace-flash",
+            "rock",
+            "--seconds",
+            "180",
+            "--max-seconds",
+            "240",
+        ])?;
+        let batch = read_batch(
+            "- {prompt: rock, output: a.wav}\n\
+             - {prompt: rock, output: b.wav, seconds: 45, max_seconds: 70}\n\
+             - {prompt: rock, output: c.wav, seconds: 50}",
+        )?;
+        let timing = |job: &Job| job.timing(args.seconds, args.max_seconds);
+        assert_eq!(timing(&batch.jobs[0])?, (180, 240));
+        assert_eq!(timing(&batch.jobs[1])?, (45, 70));
+        assert_eq!(batch.jobs[2].timing(30, None)?, (50, 50));
+        assert!(batch.jobs[2].timing(30, Some(49)).is_err());
+        assert!(batch.jobs[0].timing(180, Some(601)).is_err());
         Ok(())
     }
 

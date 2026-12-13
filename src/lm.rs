@@ -1,4 +1,4 @@
-use crate::{DSpark, target::Target};
+use crate::{DSpark, StopReason, target::Target};
 use anyhow::{Context, Result, anyhow, ensure};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::path::{Path, PathBuf};
@@ -255,14 +255,15 @@ impl Lm {
         limit: usize,
         seed: u64,
         mut emit: impl FnMut(i32, &mut Target) -> Result<()>,
-    ) -> Result<usize> {
+    ) -> Result<StopReason> {
         let first = self.first;
-        let mut n = 0;
-        self.sample(prefix, limit, seed, true, |id, target| {
-            emit(id - first, target)?;
-            n += 1;
-            Ok(())
+        let stop = self.sample(prefix, limit, seed, true, |id, target| {
+            emit(id - first, target)
         })?;
-        Ok(n)
+        Ok(if stop.is_some() {
+            StopReason::EndToken
+        } else {
+            StopReason::MaxSeconds
+        })
     }
 }

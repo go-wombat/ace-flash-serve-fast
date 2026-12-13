@@ -91,11 +91,14 @@ Save the YAML above as `jobs.yaml` and run `docker start -ai ace-flash < jobs.ya
 | --- | --- |
 | `prompt` | Describe the music. |
 | `output` | Choose the WAV filename. |
-| `seconds` | Set the length from 1 to 600 seconds. Default 30. |
+| `seconds` | Set the target song length from 1 to 600 seconds. Default 30. |
+| `max_seconds` | Let the song finish up to this limit. Defaults to `seconds`, up to 600. |
 | `seed` | Repeat a generation. Default 42. |
 | `lyrics`, `language` | Add lyrics and a vocal language such as `en`. |
 | `raw` | Set to `true` to save the original 32-bit float WAV. |
 | `deshimmer` | Blend in high-frequency repair from 0 to 100%. Default 0 (off). |
+
+For a three-minute song with room for an outro, use `seconds: 180` and `max_seconds: 240` (CLI `--seconds 180 --max-seconds 240`). The log shows `stop eos` when the model finishes or `stop max_seconds` when it hits the limit.
 
 ### WAV output
 

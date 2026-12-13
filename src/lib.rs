@@ -53,15 +53,23 @@ pub struct Engine {
 pub struct Song<'a> {
     pub prompt: &'a str,
     pub lyrics: &'a str,
+    /// Duration requested in the music plan and DiT conditioning.
     pub seconds: u32,
     pub seed: u64,
     pub language: Option<&'a str>,
     pub steps: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    EndToken,
+    MaxSeconds,
+}
+
 #[derive(Debug)]
 pub struct Stats {
     pub frames: usize,
+    pub stop_reason: StopReason,
     pub elapsed: Duration,
     pub first_pcm: Duration,
     pub planning: Duration,
@@ -118,12 +126,25 @@ impl Engine {
     pub fn generate(
         &mut self,
         song: Song<'_>,
+        output: impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<Stats> {
+        let limit = song.seconds;
+        self.generate_with_limit(song, limit, output)
+    }
+
+    /// Keep the requested song length in the plan while allowing the model to
+    /// finish on its own up to `max_seconds`. Open the engine for that limit.
+    pub fn generate_with_limit(
+        &mut self,
+        song: Song<'_>,
+        max_seconds: u32,
         mut output: impl FnMut(&[f32]) -> Result<()>,
     ) -> Result<Stats> {
         ensure!(self.usable, "reopen engine after an interrupted generation");
         ensure!(!song.prompt.trim().is_empty(), "empty music prompt");
         ensure!(
-            (1..=self.max_seconds).contains(&song.seconds),
+            (1..=self.max_seconds).contains(&max_seconds)
+                && (1..=max_seconds).contains(&song.seconds),
             "invalid duration for this engine"
         );
         ensure!((1..=64).contains(&song.steps), "solver steps must be 1..64");
@@ -189,21 +210,21 @@ impl Engine {
             decoder += time.elapsed();
             Ok(())
         };
-        let budget = song.seconds as usize * 25;
-        let mut received = 0;
+        let budget = max_seconds as usize * 25;
+        let mut frames = 0;
         // An interrupted generation may leave the recurrent state ahead of the published audio.
         self.usable = false;
         let music_start = Instant::now();
-        let frames = self.lm.music(
+        let stop_reason = self.lm.music(
             &prefix,
             budget,
             song.seed.wrapping_add(1),
             |token, target| {
                 ids.push(token);
-                received += 1;
+                frames += 1;
                 if ids.len() == WINDOW {
                     target.park();
-                    render(&ids, &mut timeline, received == budget)?;
+                    render(&ids, &mut timeline, frames == budget)?;
                     ids.drain(..WINDOW - CONTEXT);
                 }
                 Ok(())
@@ -220,6 +241,7 @@ impl Engine {
         self.usable = true;
         Ok(Stats {
             frames,
+            stop_reason,
             elapsed: start.elapsed(),
             first_pcm: first.context("no PCM produced")?,
             planning,
