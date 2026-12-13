@@ -12,7 +12,7 @@ The chart compares our `fast` run on a **70 W RTX PRO 2000** with [ACE’s publi
 
 ## Speed
 
-All four modes generated the [same three-minute jazz track](#quick-start) on the RTX PRO 2000. **The WAV files matched byte for byte.**
+All four modes generated the [same three-minute jazz track](#quick-start) on the RTX PRO 2000. **The raw WAV files matched byte for byte.** Times cover generation through the last audio sample. WAV export runs separately.
 
 | | `gpu` | `fast` | `balanced` | `minimal` |
 | --- | ---: | ---: | ---: | ---: |
@@ -94,9 +94,22 @@ Save the YAML above as `jobs.yaml` and run `docker start -ai ace-flash < jobs.ya
 | `seconds` | Set the length from 1 to 600 seconds. Default 30. |
 | `seed` | Repeat a generation. Default 42. |
 | `lyrics`, `language` | Add lyrics and a vocal language such as `en`. |
+| `raw` | Set to `true` to save the original 32-bit float WAV. |
+
+### WAV output
+
+By default, songs use [ACE's listening export](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/54cc0996633b726a1d01c7cec9e05816ef9b758e/acemusic/audio_output.py) in Rust. You get 24-bit stereo at 48 kHz, with a −16 LUFS target and 4× oversampled soft clipping.
+
+Use `--raw` to keep the original float WAV. Export a saved take without loading the models or generating again.
+
+```sh
+./target/release/ace-flash --export-wav take.wav -o song.wav
+```
 
 <details>
 <summary>Stream to a local player</summary>
+
+The live stream always carries raw stereo float samples.
 
 ```sh
 CUDA_ARCH=120 cargo build --locked --release --features cuda

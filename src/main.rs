@@ -1,7 +1,7 @@
 use ace_flash::{DSpark, Engine, Memory, Song};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use hound::{SampleFormat, WavSpec, WavWriter};
+use hound::WavWriter;
 use serde::Deserialize;
 use std::{
     fs,
@@ -9,6 +9,8 @@ use std::{
     path::{Path, PathBuf},
     time::Instant,
 };
+
+mod export;
 
 #[cfg(feature = "cuda")]
 unsafe extern "C" {
@@ -22,13 +24,19 @@ unsafe extern "C" {
 )]
 struct Args {
     /// Description of the music
-    #[arg(required_unless_present = "batch", conflicts_with = "batch")]
+    #[arg(required_unless_present_any = ["batch", "export_wav"], conflicts_with_all = ["batch", "export_wav"])]
     prompt: Option<String>,
     /// YAML list of songs or a mapping with memory settings and jobs
     #[arg(long)]
     batch: Option<PathBuf>,
     #[arg(short, long, default_value = "song.wav")]
     output: PathBuf,
+    /// Keep the decoder's original 32-bit float WAV instead of the ACE 24-bit export
+    #[arg(long, conflicts_with = "pcm_stdout")]
+    raw: bool,
+    /// Export a saved raw 48 kHz stereo float WAV without loading the models
+    #[arg(long, conflicts_with_all = ["batch", "pcm_stdout", "raw", "lyrics_file"])]
+    export_wav: Option<PathBuf>,
     /// Optional UTF-8 lyrics
     #[arg(long)]
     lyrics_file: Option<PathBuf>,
@@ -67,6 +75,7 @@ struct Args {
 struct Job {
     prompt: String,
     output: PathBuf,
+    raw: Option<bool>,
     lyrics: Option<String>,
     language: Option<String>,
     seconds: Option<u32>,
@@ -103,6 +112,9 @@ fn parent(path: &Path) -> &Path {
 
 fn main() -> Result<()> {
     let mut args = Args::parse();
+    if let Some(input) = &args.export_wav {
+        return export::save(input, &args.output);
+    }
     let mut jobs: Vec<Job> = if let Some(batch) = &args.batch {
         ensure!(
             args.lyrics_file.is_none(),
@@ -117,6 +129,7 @@ fn main() -> Result<()> {
         vec![Job {
             prompt: args.prompt.unwrap(),
             output: args.output,
+            raw: None,
             lyrics: args.lyrics_file.map(fs::read_to_string).transpose()?,
             language: None,
             seconds: None,
@@ -192,13 +205,7 @@ fn main() -> Result<()> {
             })?
         } else {
             let mut tmp = tempfile::NamedTempFile::new_in(parent(&job.output))?;
-            let spec = WavSpec {
-                channels: 2,
-                sample_rate: 48000,
-                bits_per_sample: 32,
-                sample_format: SampleFormat::Float,
-            };
-            let mut wav = WavWriter::new(BufWriter::new(tmp.as_file_mut()), spec)?;
+            let mut wav = WavWriter::new(BufWriter::new(tmp.as_file_mut()), export::RAW)?;
             let stats = engine.generate(song, |pcm| {
                 for &s in pcm {
                     wav.write_sample(s)?;
@@ -206,8 +213,12 @@ fn main() -> Result<()> {
                 Ok(())
             })?;
             wav.finalize()?;
-            tmp.persist_noclobber(&job.output)
-                .context("could not save WAV")?;
+            if job.raw.unwrap_or(args.raw) {
+                tmp.persist_noclobber(&job.output)
+                    .context("could not save WAV")?;
+            } else {
+                export::save(tmp.path(), &job.output)?;
+            }
             eprintln!("{}", job.output.display());
             stats
         };
@@ -247,6 +258,18 @@ mod tests {
         assert_eq!(configured.jobs[0].prompt, "jazz");
         assert!(read_batch(&format!("memory: typo\njobs:\n{list}")).is_err());
         assert!(read_batch(&format!("ram_layer: 8\njobs:\n{list}")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn output_flags_and_batch_defaults() -> Result<()> {
+        let args = Args::try_parse_from(["ace-flash", "jazz"])?;
+        assert!(!args.raw && !args.pcm_stdout);
+        assert!(Args::try_parse_from(["ace-flash", "jazz", "--raw"])?.raw);
+        assert!(Args::try_parse_from(["ace-flash", "--export-wav", "take.wav"]).is_ok());
+        assert!(Args::try_parse_from(["ace-flash", "--export-wav", "take.wav", "--raw"]).is_err());
+        let batch = read_batch("- {prompt: rock, output: take.wav, raw: true}")?;
+        assert_eq!(batch.jobs[0].raw, Some(true));
         Ok(())
     }
 
