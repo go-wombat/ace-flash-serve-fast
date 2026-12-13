@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, ensure};
 use hound::{SampleFormat, WavReader, WavSpec};
-use std::io::{BufWriter, Read, Seek, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 use std::time::Instant;
 
@@ -14,15 +14,25 @@ pub const RAW: WavSpec = WavSpec {
     sample_format: SampleFormat::Float,
 };
 
-pub fn save(input: &Path, output: &Path) -> Result<()> {
+pub fn save(input: &Path, output: &Path, mix: u8) -> Result<()> {
     ensure!(
         !output.exists(),
         "output already exists: {}",
         output.display()
     );
-    let start = Instant::now();
     let mut wav = WavReader::open(input)?;
     ensure!(wav.spec() == RAW, "expected 48 kHz stereo float32 WAV");
+    if mix > 0 {
+        let start = Instant::now();
+        let mut file = tempfile::tempfile_in(super::parent(output))?;
+        let mut writer = hound::WavWriter::new(BufWriter::new(&mut file), RAW)?;
+        super::deshimmer::process(&mut wav, &mut writer, mix)?;
+        writer.finalize()?;
+        file.rewind()?;
+        wav = WavReader::new(BufReader::new(file))?;
+        eprintln!("Deshimmer {mix}% | {:.2}s", start.elapsed().as_secs_f64());
+    }
+    let start = Instant::now();
     let mut tmp = tempfile::NamedTempFile::new_in(super::parent(output))?;
     let gain = render(&mut wav, BufWriter::new(tmp.as_file_mut()))?;
     tmp.persist_noclobber(output)

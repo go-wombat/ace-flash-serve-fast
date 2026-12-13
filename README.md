@@ -95,6 +95,7 @@ Save the YAML above as `jobs.yaml` and run `docker start -ai ace-flash < jobs.ya
 | `seed` | Repeat a generation. Default 42. |
 | `lyrics`, `language` | Add lyrics and a vocal language such as `en`. |
 | `raw` | Set to `true` to save the original 32-bit float WAV. |
+| `deshimmer` | Blend in high-frequency repair from 0 to 100%. Default 0 (off). |
 
 ### WAV output
 
@@ -105,6 +106,14 @@ Use `--raw` to keep the original float WAV. Export a saved take without loading 
 ```sh
 ./target/release/ace-flash --export-wav take.wav -o song.wav
 ```
+
+For metallic ringing or watery cymbals, try `deshimmer: 50` on a song. The engine runs the shimmer and phase repair stages from [Deshimmer](https://github.com/TheApeMachine/deshimmer/tree/69753c0e933d934618fb8c85d0efbadf3189f92d) in Rust on the CPU before the 24-bit export. No extra weights or GPU memory.
+
+```sh
+./target/release/ace-flash --export-wav take.wav --deshimmer=50 -o repaired.wav
+```
+
+`--deshimmer` alone selects 100%. Raw WAV and live PCM bypass repair.
 
 <details>
 <summary>Stream to a local player</summary>
@@ -131,4 +140,4 @@ Run `scripts/prepare-weights.sh --dspark` once for the optional 351 MiB drafter.
 
 ## License
 
-The [ACE Music V1 Flash license](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/5d871e92f030e22ff9f2f8b1c61c78ffc7de6549/LICENSE) covers the model weights. [Upstream code licenses](dist/licenses) ship in the Docker image.
+The [ACE Music V1 Flash license](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/5d871e92f030e22ff9f2f8b1c61c78ffc7de6549/LICENSE) covers the model weights. [Upstream code licenses](dist/licenses), including [Deshimmer's MIT license](dist/licenses/Deshimmer.txt), ship in the Docker image.

@@ -10,6 +10,7 @@ use std::{
     time::Instant,
 };
 
+mod deshimmer;
 mod export;
 
 #[cfg(feature = "cuda")]
@@ -34,6 +35,10 @@ struct Args {
     /// Keep the decoder's original 32-bit float WAV instead of the ACE 24-bit export
     #[arg(long, conflicts_with = "pcm_stdout")]
     raw: bool,
+    /// Blend in Deshimmer before ACE export (0-100%, off unless requested)
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="100", default_value_t=0,
+          value_parser=clap::value_parser!(u8).range(0..=100), conflicts_with_all=["raw","pcm_stdout"])]
+    deshimmer: u8,
     /// Export a saved raw 48 kHz stereo float WAV without loading the models
     #[arg(long, conflicts_with_all = ["batch", "pcm_stdout", "raw", "lyrics_file"])]
     export_wav: Option<PathBuf>,
@@ -76,6 +81,7 @@ struct Job {
     prompt: String,
     output: PathBuf,
     raw: Option<bool>,
+    deshimmer: Option<u8>,
     lyrics: Option<String>,
     language: Option<String>,
     seconds: Option<u32>,
@@ -113,7 +119,7 @@ fn parent(path: &Path) -> &Path {
 fn main() -> Result<()> {
     let mut args = Args::parse();
     if let Some(input) = &args.export_wav {
-        return export::save(input, &args.output);
+        return export::save(input, &args.output, args.deshimmer);
     }
     let mut jobs: Vec<Job> = if let Some(batch) = &args.batch {
         ensure!(
@@ -130,6 +136,7 @@ fn main() -> Result<()> {
             prompt: args.prompt.unwrap(),
             output: args.output,
             raw: None,
+            deshimmer: None,
             lyrics: args.lyrics_file.map(fs::read_to_string).transpose()?,
             language: None,
             seconds: None,
@@ -138,6 +145,12 @@ fn main() -> Result<()> {
     };
     ensure!(!jobs.is_empty(), "empty batch");
     for job in &jobs {
+        let mix = job.deshimmer.unwrap_or(args.deshimmer);
+        ensure!(mix <= 100, "deshimmer must be in 0..=100");
+        ensure!(
+            mix == 0 || !job.raw.unwrap_or(args.raw),
+            "deshimmer requires 24-bit export"
+        );
         ensure!(
             !job.prompt.trim().is_empty()
                 && (1..=600).contains(&job.seconds.unwrap_or(args.seconds)),
@@ -217,7 +230,11 @@ fn main() -> Result<()> {
                 tmp.persist_noclobber(&job.output)
                     .context("could not save WAV")?;
             } else {
-                export::save(tmp.path(), &job.output)?;
+                export::save(
+                    tmp.path(),
+                    &job.output,
+                    job.deshimmer.unwrap_or(args.deshimmer),
+                )?;
             }
             eprintln!("{}", job.output.display());
             stats
@@ -270,6 +287,28 @@ mod tests {
         assert!(Args::try_parse_from(["ace-flash", "--export-wav", "take.wav", "--raw"]).is_err());
         let batch = read_batch("- {prompt: rock, output: take.wav, raw: true}")?;
         assert_eq!(batch.jobs[0].raw, Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn deshimmer_is_opt_in_for_wav_exports() -> Result<()> {
+        assert_eq!(Args::try_parse_from(["ace-flash", "test"])?.deshimmer, 0);
+        assert_eq!(
+            Args::try_parse_from(["ace-flash", "test", "--deshimmer"])?.deshimmer,
+            100
+        );
+        assert_eq!(
+            Args::try_parse_from(["ace-flash", "--export-wav", "take.wav", "--deshimmer=65"])?
+                .deshimmer,
+            65
+        );
+        assert!(Args::try_parse_from(["ace-flash", "test", "--deshimmer=101"]).is_err());
+        assert!(Args::try_parse_from(["ace-flash", "test", "--raw", "--deshimmer"]).is_err());
+        assert!(
+            Args::try_parse_from(["ace-flash", "test", "--pcm-stdout", "--deshimmer"]).is_err()
+        );
+        let batch = read_batch("- {prompt: rock, output: take.wav, deshimmer: 75}")?;
+        assert_eq!(batch.jobs[0].deshimmer, Some(75));
         Ok(())
     }
 
