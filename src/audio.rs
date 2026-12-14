@@ -40,7 +40,14 @@ unsafe extern "C" {
         lyric: *const i32,
         llen: i32,
     ) -> bool;
-    fn ace_window(audio: *mut c_void, ids: *const i32, n: i32, seed: u64, noise: *mut f32) -> f32;
+    fn ace_window(
+        audio: *mut c_void,
+        ids: *const i32,
+        n: i32,
+        seed: u64,
+        noise: *mut f32,
+        whole: bool,
+    ) -> f32;
     #[cfg(feature = "cuda")]
     fn ace_backbone_done(audio: *mut c_void);
     #[cfg(feature = "cuda")]
@@ -144,10 +151,12 @@ impl Audio {
         seed: u64,
         steps: usize,
         sampler: crate::Sampler,
+        whole: bool,
     ) -> Result<Vec<f32>> {
         ensure!(
             self.cached_condition.is_some()
-                && (1..=WINDOW).contains(&ids.len())
+                && (1..=if whole { 15000 } else { WINDOW }).contains(&ids.len())
+                && (!whole || reference.is_empty())
                 && ids.iter().all(|id| (0..32768).contains(id)),
             "invalid DiT input"
         );
@@ -157,7 +166,13 @@ impl Audio {
                 && reference.len() <= CONTEXT * DIM,
             "invalid overlap"
         );
-        let mut noise = vec![0.; ids.len() * DIM];
+        let valid = ids.len() * DIM;
+        let padded = if whole {
+            ids.len().next_multiple_of(2)
+        } else {
+            ids.len()
+        };
+        let mut noise = vec![0.; padded * DIM];
         let shift = unsafe {
             ace_window(
                 self.handle.as_ptr(),
@@ -165,6 +180,7 @@ impl Audio {
                 ids.len() as i32,
                 seed,
                 noise.as_mut_ptr(),
+                whole,
             )
         };
         ensure!(shift.is_finite(), "failed to load DiT weights into VRAM");
@@ -177,7 +193,8 @@ impl Audio {
                 .zip(&reference[..locked])
                 .zip(&noise[..locked])
                 .for_each(|((v, r), n)| *v = (1. - t) * r + t * n);
-            input[locked..].copy_from_slice(&x[locked..]);
+            input[locked..valid].copy_from_slice(&x[locked..valid]);
+            input[valid..].copy_from_slice(&noise[valid..]);
             unsafe {
                 ace_velocity(
                     self.handle.as_ptr(),
@@ -191,6 +208,7 @@ impl Audio {
         unsafe {
             ace_backbone_done(self.handle.as_ptr())
         };
+        state.truncate(valid);
         state[..locked].copy_from_slice(&reference[..locked]);
         for row in 0..redo {
             let blend = row as f32 / (redo - 1).max(1) as f32;

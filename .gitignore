@@ -5,3 +5,4 @@
 !/dist/licenses/
 /output/
 *.wav
+*.ace

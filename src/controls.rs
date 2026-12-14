@@ -3,7 +3,9 @@ use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::borrow::Cow;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Deserialize, serde::Serialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Sampler {
     #[default]
@@ -43,6 +45,12 @@ pub struct Controls {
     /// Follow a saved ABC score (CLI file, YAML inline ABC)
     #[arg(long, value_name = "FILE", value_parser = read_score)]
     pub score: Option<String>,
+    /// Shift the ABC vocal line in octaves, generating a score if needed
+    #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+    pub vocal_octave: i8,
+    /// Denoise the complete song together (more VRAM, later first PCM)
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    pub whole_song: Option<bool>,
     /// DiT solver (default ab3)
     #[arg(long, value_enum)]
     pub sampler: Option<Sampler>,
@@ -81,10 +89,29 @@ impl Controls {
             self.timesignature != Some(0),
             "timesignature must be positive"
         );
+        ensure!(
+            (-2..=2).contains(&self.vocal_octave),
+            "vocal_octave must be in -2..=2"
+        );
         if let Some(score) = &self.score {
             prompt::validate_score(score)?;
         }
         self.sampling.unwrap_or_default().validate()
+    }
+
+    pub fn validate_replay(&self) -> Result<()> {
+        self.validate()?;
+        ensure!(
+            self.voice.is_none()
+                && self.score.is_none()
+                && self.vocal_octave == 0
+                && self.sampling.is_none()
+                && self.bpm.is_none()
+                && self.keyscale.is_none()
+                && self.timesignature.is_none(),
+            "saved tokens already fix the voice prompt, score, sampling and musical metadata"
+        );
+        Ok(())
     }
 
     pub(crate) fn with_voice<'a>(&self, caption: &'a str) -> Cow<'a, str> {

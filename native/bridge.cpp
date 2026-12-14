@@ -140,25 +140,34 @@ extern "C" bool ace_condition(Audio *a, const int32_t *p, int pn,
   return true;
 }
 extern "C" float ace_window(Audio *a, const int32_t *ids, int n, uint64_t seed,
-                            float *noise) {
+                            float *noise, bool whole) {
+  if (n <= 0 || n > (whole ? 15000 : 768))
+    return NAN;
   auto &c = a->condition;
   auto &m = a->dit;
 #ifdef ACE_REQUIRE_CUDA
   if (!a->ram.load(a->parked, m.backends.backend))
     return NAN;
 #endif
-  c.frames = n;
+  // Match ACE's full-context recipe. For an odd length, repeat the last
+  // code but mask the extra frame and keep its latent at silence.
+  c.frames = n + (whole && n % 2);
   c.codes.assign(ids, ids + n);
-  c.mask.assign(n, 1);
-  c.marks.resize(n);
-  c.source.resize(size_t(n) * 128);
-  for (int i = 0; i < n; ++i) {
+  c.codes.resize(c.frames, ids[n - 1]);
+  c.mask.assign(c.frames, 1);
+  if (c.frames > n)
+    c.mask[n] = 0;
+  c.marks.resize(c.frames);
+  c.source.resize(size_t(c.frames) * 128);
+  for (int i = 0; i < c.frames; ++i) {
     c.marks[i] = i % 5 == 0 ? std::min(i / 5 + 1, m.time_marks - 1) : 0;
     std::copy_n(m.silence + size_t(i % m.silence_rows) * 128, 128,
                 c.source.data() + size_t(i) * 128);
   }
-  auto seeded = dit_seeded_noise(768, seed);
+  auto seeded = dit_seeded_noise(whole ? n : 768, seed);
   std::copy_n(seeded.data(), size_t(n) * 128, noise);
+  if (c.frames > n)
+    std::copy_n(c.source.data() + n * 128, 128, noise + n * 128);
   return m.shift;
 }
 extern "C" void ace_velocity(Audio *a, const float *x, float t, float *v) {

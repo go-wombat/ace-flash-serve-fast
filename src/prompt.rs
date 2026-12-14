@@ -6,6 +6,10 @@ const INSTRUCTION: &str = "Generate audio semantic tokens based on the given con
 const CAPTION_HEADER: &str = "# Caption\n";
 const USER_LIMIT: usize = 4096;
 
+pub fn dit_prompt(caption: &str, metas: &str) -> String {
+    format!("# Instruction\n{INSTRUCTION}\n\n# Caption\n{caption}\n\n# Metas\n{metas}")
+}
+
 pub fn check_voice_caption(caption: &str) -> Result<()> {
     ensure!(
         CAPTION_HEADER.len() + caption.chars().count() <= USER_LIMIT,
@@ -46,7 +50,7 @@ fn instrumental(s: &str) -> bool {
 
 pub struct Plan {
     pub prefix: String,
-    pub prompt: String,
+    pub metas: String,
     pub lyric: String,
     pub language: String,
     pub dit_caption: String,
@@ -122,8 +126,8 @@ impl Plan {
                 .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
             "expected a vocal language code"
         );
-        let prompt = format!(
-            "# Instruction\n{INSTRUCTION}\n\n# Caption\n{cap}\n\n# Metas\n- bpm: {bpm}\n- timesignature: {}\n- keyscale: {key}\n- duration: {seconds} seconds\n<|endoftext|>\n",
+        let metas = format!(
+            "- bpm: {bpm}\n- timesignature: {}\n- keyscale: {key}\n- duration: {seconds} seconds\n<|endoftext|>\n",
             meter.trim()
         );
         let lyric = format!("# Languages\n{lang}\n\n# Lyric\n{lyrics}<|endoftext|>\n");
@@ -164,7 +168,7 @@ impl Plan {
         let prefix = format!("{chat}<think>{fields}\n</think>");
         Ok(Self {
             prefix,
-            prompt,
+            metas,
             lyric,
             language: lang,
             dit_caption: cap,
@@ -341,7 +345,7 @@ mod tests {
             direct.dit_caption,
             "Piano trio. Lead: deep alto, warm and husky."
         );
-        assert!(direct.prompt.contains("- bpm: 120"));
+        assert!(direct.metas.contains("- bpm: 120"));
         settings.voice = None;
         let only_dit = make(&settings)?;
         assert_eq!(only_dit.prefix, make(&Controls::default())?.prefix);
@@ -361,7 +365,7 @@ mod tests {
         let plan = Plan::from_generated("", fields, "pop", "Sing!", 30, None, &controls)?;
         for expected in ["bpm: 120", "timesignature: 3", "keyscale: B♭ minor"] {
             assert!(plan.prefix.contains(expected));
-            assert!(plan.prompt.contains(expected));
+            assert!(plan.metas.contains(expected));
         }
         assert!(validate_score("K:C\nCDEF | GAB").is_err());
         assert!(validate_score("K:C\nCDEF |</abc>").is_err());

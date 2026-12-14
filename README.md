@@ -101,6 +101,9 @@ Save the YAML above as `jobs.yaml` and run `docker start -ai ace-flash < jobs.ya
 | `bpm`, `keyscale`, `timesignature` | Set tempo, key and beats per bar. These override the score and the model’s choices. |
 | `abc` | Set to `true` to compose melody and chords before generating audio. Saves `song.abc` alongside `song.wav`. Off by default. |
 | `score` | Reuse melody and chords from inline ABC. On the CLI, pass `--score song.abc`. |
+| `vocal_octave` | Shift the ABC vocal melody by −2 to +2 octaves. Keeps chords and instruments in place. Generates ABC if needed. |
+| `whole_song` | Set to `true` to give DiT the entire song at every step. Uses more VRAM on long tracks. Streaming stays on by default. |
+| `save_tokens`, `load_tokens` | Save a take as a small `.ace` file and render it again without running Qwen. |
 | `sampling` | Tune Qwen separately for `plan`, `abc` and `music`. |
 | `sampler`, `steps` | Choose `ab3` (15 steps) or `euler` (16 steps). Set 1–100 steps. |
 | `pronunciation` | Spell out numbers, abbreviations or tricky phrases in this song. Both stages receive the same text. |
@@ -119,6 +122,7 @@ Give the singer a register, texture and delivery. Keep instruments and style in 
 jobs:
   - prompt: Slow blues rock, sparse electric guitar and brushed drums
     voice: Deep gravelly baritone, intimate verses and a growling chorus
+    vocal_octave: -1
     language: en
     seed: 241225
     bpm: 105
@@ -128,10 +132,29 @@ jobs:
       [Verse 1]
       At six they sent my brother down
       At eight they sent his jacket back
+    save_tokens: blues.ace
     output: blues.wav
 ```
 
-For a different vocal take, change `voice`. To keep the composition and try a different mix, set `dit_caption` or `dit_seed`. A custom DiT caption still includes your `voice` description. Use `show_caption: true` to check it.
+Change `voice` to steer the vocal tone or `vocal_octave` to move the notes in the `V: Vocal` part. The shifted melody is in `blues.abc`.
+
+### Render another mix
+
+The `.ace` file keeps the music tokens, lyrics, DiT settings and WAV export mix. Replay the take or try a full-song render in the same container. A replay-only batch skips loading Qwen and DSpark.
+
+```sh
+docker start -ai ace-flash <<'YAML'
+- load_tokens: blues.ace
+  output: repeat.wav
+- load_tokens: blues.ace
+  whole_song: true
+  dit_caption: Close dry vocal, warm guitar and a small live room
+  dit_seed: 73
+  output: live.wav
+YAML
+```
+
+On the CLI, use `--save-tokens blues.ace` and `--load-tokens blues.ace -o repeat.wav`. Override `sampler`, `steps` or `deshimmer` per render. A custom DiT caption keeps your `voice` description. Use `show_caption: true` to check it.
 
 <details>
 <summary>Qwen sampling defaults</summary>

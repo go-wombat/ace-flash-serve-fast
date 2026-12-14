@@ -1,4 +1,4 @@
-use ace_flash::{Controls, DSpark, Engine, Memory, Sampler, Song, StopReason};
+use ace_flash::{Controls, DSpark, Engine, Memory, Sampler, Song, StopReason, Take};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use hound::WavWriter;
@@ -28,13 +28,19 @@ unsafe extern "C" {
 )]
 struct Args {
     /// Description of the music
-    #[arg(required_unless_present_any = ["batch", "export_wav", "check_lyrics"], conflicts_with_all = ["batch", "export_wav"])]
+    #[arg(required_unless_present_any = ["batch", "export_wav", "check_lyrics", "load_tokens"], conflicts_with_all = ["batch", "export_wav"])]
     prompt: Option<String>,
     /// YAML list of songs or a mapping with memory settings and jobs
     #[arg(long, conflicts_with = "song_controls")]
     batch: Option<PathBuf>,
     #[arg(short, long, default_value = "song.wav")]
     output: PathBuf,
+    /// Save music tokens and render settings to a .ace file
+    #[arg(long, conflicts_with_all=["batch","export_wav","check_lyrics"])]
+    save_tokens: Option<PathBuf>,
+    /// Render a .ace file without loading the music LM
+    #[arg(long, conflicts_with_all=["prompt","batch","export_wav","check_lyrics","lyrics_file","language","abc","seconds","max_seconds","seed","depth"])]
+    load_tokens: Option<PathBuf>,
     /// Keep the decoder's original 32-bit float WAV instead of the ACE 24-bit export
     #[arg(long, conflicts_with = "pcm_stdout")]
     raw: bool,
@@ -116,7 +122,10 @@ fn parse_seed(value: &str) -> Result<Seed> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Job {
+    #[serde(default)]
     prompt: String,
+    save_tokens: Option<PathBuf>,
+    load_tokens: Option<PathBuf>,
     output: PathBuf,
     raw: Option<bool>,
     deshimmer: Option<u8>,
@@ -211,6 +220,8 @@ fn main() -> Result<()> {
         vec![Job {
             prompt: args.prompt.unwrap_or_default(),
             output: args.output,
+            save_tokens: args.save_tokens,
+            load_tokens: args.load_tokens,
             raw: None,
             deshimmer: None,
             lyrics: args.lyrics_file.map(fs::read_to_string).transpose()?,
@@ -227,9 +238,39 @@ fn main() -> Result<()> {
     ensure!(!jobs.is_empty(), "empty batch");
     let mut queue = Vec::with_capacity(jobs.len());
     let mut limit = 0;
+    let mut saved = std::collections::HashSet::new();
     let mut paths = std::collections::HashSet::new();
     for mut job in jobs {
-        job.controls.validate()?;
+        let take = if let Some(path) = &job.load_tokens {
+            job.controls.validate_replay()?;
+            ensure!(
+                job.prompt.is_empty()
+                    && job.lyrics.is_none()
+                    && job.language.is_none()
+                    && job.abc.is_none()
+                    && job.seed.is_none()
+                    && job.seconds.is_none()
+                    && job.max_seconds.is_none()
+                    && !args.abc
+                    && args.language.is_none()
+                    && !args.check_lyrics,
+                "use only renderer and export settings with load_tokens"
+            );
+            // A previous job in this batch can create a take. Validate every
+            // existing file before allocating GPU memory or writing any audio.
+            if saved.contains(path) {
+                None
+            } else {
+                Some(
+                    Take::load(path)
+                        .with_context(|| format!("cannot replay {}", path.display()))?,
+                )
+            }
+        } else {
+            job.controls.validate()?;
+            ensure!(!job.prompt.trim().is_empty(), "empty music prompt");
+            None
+        };
         ensure!(
             job.steps.is_none_or(|v| (1..=100).contains(&v)),
             "steps must be in 1..=100"
@@ -250,29 +291,39 @@ fn main() -> Result<()> {
                 continue;
             }
         }
-        let (seconds, max_seconds) = job.timing(args.seconds, args.max_seconds)?;
+        let (seconds, max_seconds) = if job.load_tokens.is_some() {
+            (0, 0)
+        } else {
+            job.timing(args.seconds, args.max_seconds)?
+        };
         let mix = job.wav_mix(args.raw || args.pcm_stdout, args.deshimmer)?;
-        let abc = job.abc.unwrap_or(args.abc) || job.controls.score.is_some();
-        ensure!(!job.prompt.trim().is_empty(), "empty music prompt");
-        if !args.pcm_stdout {
-            ensure!(parent(&job.output).is_dir(), "missing output directory");
-            let score =
-                (abc && job.controls.score.is_none()).then(|| job.output.with_extension("abc"));
-            for path in std::iter::once(&job.output).chain(score.iter()) {
-                ensure!(
-                    !path.try_exists()?,
-                    "output already exists: {}",
-                    path.display()
-                );
-                ensure!(
-                    paths.insert(path.clone()),
-                    "duplicate output: {}",
-                    path.display()
-                );
-            }
+        let shifted = job.controls.vocal_octave != 0;
+        let abc = job.abc.unwrap_or(args.abc) || job.controls.score.is_some() || shifted;
+        let score = (abc && (job.controls.score.is_none() || shifted))
+            .then(|| job.output.with_extension("abc"));
+        let outputs = (!args.pcm_stdout)
+            .then_some(&job.output)
+            .into_iter()
+            .chain(score.iter().filter(|_| !args.pcm_stdout))
+            .chain(job.save_tokens.iter());
+        for path in outputs {
+            ensure!(parent(path).is_dir(), "missing output directory");
+            ensure!(
+                !path.try_exists()?,
+                "output already exists: {}",
+                path.display()
+            );
+            ensure!(
+                paths.insert(path.clone()),
+                "duplicate output: {}",
+                path.display()
+            );
+        }
+        if let Some(path) = &job.save_tokens {
+            saved.insert(path.clone());
         }
         limit = limit.max(max_seconds);
-        queue.push((job, seconds, max_seconds, mix, abc));
+        queue.push((job, seconds, max_seconds, mix, abc, take));
     }
     if args.check_lyrics {
         return Ok(());
@@ -285,51 +336,74 @@ fn main() -> Result<()> {
     }
 
     eprintln!(
-        "Memory {:?} | DiT {}/24 layers in RAM | LM and decoder {}",
+        "Memory {:?} | DiT {}/24 layers in RAM",
         args.memory,
-        args.ram_layers.unwrap_or_else(|| args.memory.ram_layers()),
-        if args.memory == Memory::Minimal {
-            "offload"
-        } else {
-            "resident"
-        }
+        args.ram_layers.unwrap_or_else(|| args.memory.ram_layers())
     );
-    let mut engine = Engine::open_with_memory(
-        &args.runtime,
-        limit,
-        args.depth,
-        args.memory,
-        args.ram_layers,
-    )?;
-    if let Some(mode) = args.dspark {
-        engine.enable_dspark(&args.runtime.join("gguf/dspark.gguf"), mode)?;
-    }
+    let mut engine = if limit == 0 {
+        eprintln!("Replay | skipping Qwen and DSpark weights");
+        Engine::open_renderer(&args.runtime, args.memory, args.ram_layers)?
+    } else {
+        let mut engine = Engine::open_with_memory(
+            &args.runtime,
+            limit,
+            args.depth,
+            args.memory,
+            args.ram_layers,
+        )?;
+        if let Some(mode) = args.dspark {
+            engine.enable_dspark(&args.runtime.join("gguf/dspark.gguf"), mode)?;
+        }
+        engine
+    };
     eprintln!("Loaded models in {:.2}s", started.elapsed().as_secs_f64());
-    for (job, seconds, max_seconds, mix, abc) in queue {
-        let seed = job.seed.unwrap_or(args.seed).0.unwrap_or_else(|| {
-            let seed = u64::from(rand::random::<u32>());
-            eprintln!("Seed {seed}");
-            seed
-        });
-        let song = Song {
-            prompt: &job.prompt,
-            lyrics: job.lyrics.as_deref().unwrap_or(""),
-            seconds,
-            seed,
-            language: job.language.as_deref().or(args.language.as_deref()),
-            steps: job
-                .steps
-                .or(args.steps)
-                .unwrap_or(if job.controls.sampler == Some(Sampler::Euler) {
-                    16
-                } else {
-                    15
-                })
-                .into(),
+    for (job, seconds, max_seconds, mix, abc, take) in queue {
+        let take = match (&job.load_tokens, take) {
+            (Some(path), None) => Some(Take::load(path)?),
+            (_, take) => take,
         };
-        let stats = if args.pcm_stdout {
+        let mix = match &take {
+            Some(take)
+                if !args.pcm_stdout
+                    && !args.raw
+                    && args.deshimmer.is_none()
+                    && job.raw.is_none()
+                    && job.deshimmer.is_none() =>
+            {
+                take.mix
+            }
+            _ => mix,
+        };
+        let generate = |out: &mut dyn FnMut(&[f32]) -> Result<()>| {
+            if let Some(take) = take {
+                return engine.replay(take, &job.controls, job.steps.or(args.steps), out);
+            }
+            let seed = job.seed.unwrap_or(args.seed).0.unwrap_or_else(|| {
+                let seed = u64::from(rand::random::<u32>());
+                eprintln!("Seed {seed}");
+                seed
+            });
+            let song = Song {
+                prompt: &job.prompt,
+                lyrics: job.lyrics.as_deref().unwrap_or(""),
+                seconds,
+                seed,
+                language: job.language.as_deref().or(args.language.as_deref()),
+                steps: job
+                    .steps
+                    .or(args.steps)
+                    .unwrap_or(if job.controls.sampler == Some(Sampler::Euler) {
+                        16
+                    } else {
+                        15
+                    })
+                    .into(),
+            };
+            engine.generate_controlled(song, max_seconds, abc, &job.controls, out)
+        };
+        let mut stats = if args.pcm_stdout {
             let mut out = BufWriter::new(io::stdout().lock());
-            engine.generate_controlled(song, max_seconds, abc, &job.controls, |pcm| {
+            generate(&mut |pcm| {
                 for &s in pcm {
                     out.write_all(&s.to_le_bytes())?;
                 }
@@ -339,13 +413,12 @@ fn main() -> Result<()> {
         } else {
             let mut tmp = tempfile::NamedTempFile::new_in(parent(&job.output))?;
             let mut wav = WavWriter::new(BufWriter::new(tmp.as_file_mut()), export::RAW)?;
-            let stats =
-                engine.generate_controlled(song, max_seconds, abc, &job.controls, |pcm| {
-                    for &s in pcm {
-                        wav.write_sample(s)?;
-                    }
-                    Ok(())
-                })?;
+            let stats = generate(&mut |pcm| {
+                for &s in pcm {
+                    wav.write_sample(s)?;
+                }
+                Ok(())
+            })?;
             wav.finalize()?;
             if let Some(mix) = mix {
                 export::save(tmp.path(), &job.output, mix)?;
@@ -354,7 +427,7 @@ fn main() -> Result<()> {
                     .context("could not save WAV")?;
             }
             if let Some(score) = &stats.score
-                && job.controls.score.is_none()
+                && (job.controls.score.is_none() || job.controls.vocal_octave != 0)
             {
                 let path = job.output.with_extension("abc");
                 writeln!(fs::File::create_new(&path)?, "{score}")?;
@@ -363,7 +436,12 @@ fn main() -> Result<()> {
             eprintln!("{}", job.output.display());
             stats
         };
-        eprintln!("Vocal language {} | plan + DiT", stats.language);
+        if let Some(path) = &job.save_tokens {
+            stats.take.mix = mix;
+            stats.take.save(path)?;
+            eprintln!("{} | {} music tokens", path.display(), stats.frames);
+        }
+        eprintln!("Vocal language {}", stats.language);
         if let Some(score) = &stats.score {
             eprintln!(
                 "ABC | {} bytes | {:.2}s",
@@ -376,13 +454,20 @@ fn main() -> Result<()> {
             StopReason::EndToken => "eos",
             StopReason::MaxSeconds => "max_seconds",
         };
-        eprintln!("Target {seconds}s | limit {max_seconds}s | stop {reason}");
+        let music = if job.load_tokens.is_some() {
+            "skipped".to_string()
+        } else {
+            eprintln!("Target {seconds}s | limit {max_seconds}s | stop {reason}");
+            format!(
+                "{:.1} tok/s",
+                stats.frames as f64 / stats.music.as_secs_f64()
+            )
+        };
         eprintln!(
-            "{duration:.2}s audio | {:.2}s generation | {:.2}x realtime | first PCM {:.2}s | music LM {:.1} tok/s | plan {:.2}s | condition {:.2}s | DiT {:.2}s | codec {:.2}s",
+            "{duration:.2}s audio | {:.2}s generation | {:.2}x realtime | first PCM {:.2}s | music LM {music} | plan {:.2}s | condition {:.2}s | DiT {:.2}s | codec {:.2}s",
             stats.elapsed.as_secs_f64(),
             duration / stats.elapsed.as_secs_f64(),
             stats.first_pcm.as_secs_f64(),
-            stats.frames as f64 / stats.music.as_secs_f64(),
             stats.planning.as_secs_f64(),
             stats.conditioning.as_secs_f64(),
             stats.dit.as_secs_f64(),
@@ -434,9 +519,35 @@ mod tests {
     }
 
     #[test]
+    fn replay_and_vocal_controls_work_in_cli_and_batch() -> Result<()> {
+        let args = Args::try_parse_from([
+            "ace-flash",
+            "rock",
+            "--vocal-octave",
+            "-1",
+            "--whole-song",
+            "--save-tokens",
+            "a.ace",
+        ])?;
+        assert_eq!(args.controls.vocal_octave, -1);
+        assert_eq!(args.controls.whole_song, Some(true));
+        let replay =
+            Args::try_parse_from(["ace-flash", "--load-tokens", "a.ace", "--whole-song=false"])?;
+        assert_eq!(replay.controls.whole_song, Some(false));
+        assert!(
+            Args::try_parse_from(["ace-flash", "--load-tokens", "a.ace", "--seed", "3"]).is_err()
+        );
+        let jobs=read_batch("- {load_tokens: a.ace, output: b.wav, whole_song: true}\n- {load_tokens: a.ace, output: c.wav, vocal_octave: 1}")?.jobs;
+        assert!(jobs[0].controls.validate_replay().is_ok());
+        assert!(jobs[1].controls.validate_replay().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn malformed_controls_fail_before_loading_weights() {
         for field in [
             "voic: bass",
+            "vocal_octave: -3",
             "voice: ' '",
             "seed: -2",
             "bpm: .nan",

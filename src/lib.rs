@@ -2,10 +2,12 @@
 mod audio;
 mod controls;
 mod lm;
+mod octave;
 mod prompt;
 mod sampling;
 mod solver;
 mod spectrum;
+mod take;
 mod target;
 
 use anyhow::{Context, Result, ensure};
@@ -13,7 +15,10 @@ use audio::{Audio, CONTEXT, DIM, SAMPLES, WINDOW};
 pub use controls::{Controls, Sampler};
 pub use sampling::{Sampling, StageSampling};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+pub use take::Take;
+use tokenizers::Tokenizer;
 
 /// Speculative music decoding with the optional ACE drafter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Deserialize)]
@@ -48,7 +53,8 @@ impl Memory {
 }
 
 pub struct Engine {
-    lm: lm::Lm,
+    lm: Option<lm::Lm>,
+    tokenizer: Arc<Tokenizer>,
     audio: Audio,
     max_seconds: u32,
     usable: bool,
@@ -64,7 +70,7 @@ pub struct Song<'a> {
     pub steps: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StopReason {
     EndToken,
     MaxSeconds,
@@ -72,6 +78,7 @@ pub enum StopReason {
 
 #[derive(Debug)]
 pub struct Stats {
+    pub take: Take,
     pub frames: usize,
     pub stop_reason: StopReason,
     pub language: String,
@@ -89,6 +96,20 @@ pub struct Stats {
     pub decoder: Duration,
 }
 
+struct MusicInput {
+    prefix: Vec<i32>,
+    budget: usize,
+    seed: u64,
+    sampling: StageSampling,
+}
+
+fn encode(tokenizer: &Tokenizer, text: &str) -> Result<Vec<i32>> {
+    let enc = tokenizer
+        .encode(text, false)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(enc.get_ids().iter().map(|&i| i as i32).collect())
+}
+
 impl Engine {
     pub fn open(runtime: &Path, max_seconds: u32, loop_depth: u8) -> Result<Self> {
         Self::open_with_memory(runtime, max_seconds, loop_depth, Memory::Gpu, None)
@@ -100,6 +121,21 @@ impl Engine {
         runtime: &Path,
         max_seconds: u32,
         loop_depth: u8,
+        memory: Memory,
+        ram_layers: Option<u8>,
+    ) -> Result<Self> {
+        Self::open_inner(runtime, max_seconds, Some(loop_depth), memory, ram_layers)
+    }
+
+    /// Open only the text encoders, DiT and audio decoder for saved takes.
+    pub fn open_renderer(runtime: &Path, memory: Memory, ram_layers: Option<u8>) -> Result<Self> {
+        Self::open_inner(runtime, 600, None, memory, ram_layers)
+    }
+
+    fn open_inner(
+        runtime: &Path,
+        max_seconds: u32,
+        loop_depth: Option<u8>,
         memory: Memory,
         ram_layers: Option<u8>,
     ) -> Result<Self> {
@@ -118,9 +154,16 @@ impl Engine {
         let context = (25 * max_seconds as usize + 8192)
             .next_multiple_of(256)
             .min(24576);
-        let lm = lm::Lm::open(runtime, loop_depth, context, minimal)?;
+        let tokenizer = Arc::new(
+            Tokenizer::from_file(runtime.join("gguf/tokenizer.json"))
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+        );
+        let lm = loop_depth
+            .map(|depth| lm::Lm::open(runtime, depth, context, minimal, tokenizer.clone()))
+            .transpose()?;
         Ok(Self {
             lm,
+            tokenizer,
             audio: Audio::open(&runtime.join("gguf"), layers, minimal)?,
             max_seconds,
             usable: true,
@@ -129,7 +172,10 @@ impl Engine {
 
     /// Enable the optional ACE music drafter before the first song.
     pub fn enable_dspark(&mut self, weights: &Path, mode: DSpark) -> Result<()> {
-        self.lm.enable_dspark(weights, mode)
+        self.lm
+            .as_mut()
+            .context("Qwen is not loaded")?
+            .enable_dspark(weights, mode)
     }
 
     /// The callback receives committed, interleaved stereo PCM at 48 kHz, in order.
@@ -171,7 +217,7 @@ impl Engine {
         max_seconds: u32,
         abc: bool,
         controls: &Controls,
-        mut output: impl FnMut(&[f32]) -> Result<()>,
+        output: impl FnMut(&[f32]) -> Result<()>,
     ) -> Result<Stats> {
         ensure!(self.usable, "reopen engine after an interrupted generation");
         ensure!(!song.prompt.trim().is_empty(), "empty music prompt");
@@ -184,19 +230,19 @@ impl Engine {
         let steps = song.steps;
         ensure!((1..=100).contains(&steps), "solver steps must be 1..100");
         let sampling = controls.sampling.unwrap_or_default();
-        let abc = abc || controls.score.is_some();
+        let lm = self.lm.as_mut().context("Qwen is not loaded")?;
+        let abc = abc || controls.score.is_some() || controls.vocal_octave != 0;
         let start = Instant::now();
         let caption = controls.with_voice(song.prompt);
         if controls.voice.is_some() {
             prompt::check_voice_caption(&caption)?;
         }
         let chat = prompt::chat(&caption, song.lyrics, abc);
-        let chat_ids = self.lm.encode(&chat)?;
+        let chat_ids = encode(&self.tokenizer, &chat)?;
         let mut plan = None;
         let mut last_error = None;
         for i in 0..5 {
-            match self
-                .lm
+            match lm
                 .plan(
                     &chat_ids,
                     song.seed.wrapping_add(i * 1_000_003),
@@ -224,16 +270,6 @@ impl Engine {
             .ok_or_else(|| last_error.unwrap())
             .context("music planning failed")?;
         let planning = start.elapsed();
-        let mut caption = self.lm.encode(&plan.prompt)?;
-        ensure!(
-            caption.len() <= 512 || (controls.voice.is_none() && controls.dit_caption.is_none()),
-            "explicit DiT prompt needs {} tokens including metadata (limit 512), shorten the caption or voice",
-            caption.len()
-        );
-        caption.truncate(512);
-        if controls.show_caption {
-            eprintln!("DiT caption | {}", plan.dit_caption);
-        }
         let budget = max_seconds as usize * 25;
         let mut scoring = Duration::ZERO;
         let score = if abc {
@@ -242,8 +278,13 @@ impl Engine {
             let score = if let Some(given) = &controls.score {
                 given.trim().to_owned()
             } else {
-                let input = self.lm.encode(&plan.prefix)?;
-                self.lm.score(&input, song.seed, budget, sampling.abc)?
+                let input = encode(&self.tokenizer, &plan.prefix)?;
+                lm.score(&input, song.seed, budget, sampling.abc)?
+            };
+            let score = if controls.vocal_octave == 0 {
+                score
+            } else {
+                octave::transpose(&score, controls.vocal_octave)?
             };
             plan.prefix.push_str(&score);
             plan.prefix.push_str("\n</abc>");
@@ -253,15 +294,86 @@ impl Engine {
             None
         };
         plan.prefix.push_str("\n\n");
+        let source = MusicInput {
+            prefix: encode(&self.tokenizer, &plan.prefix)?,
+            budget,
+            seed: song.seed.wrapping_add(1),
+            sampling: sampling.music,
+        };
+        lm.park();
+        let take = Take {
+            language: plan.language,
+            dit_caption: plan.dit_caption,
+            voice: controls.voice.clone(),
+            metas: plan.metas,
+            lyric: plan.lyric,
+            seed: controls.dit_seed.unwrap_or(song.seed),
+            steps: steps as u8,
+            sampler: controls.sampler.unwrap_or_default(),
+            whole_song: controls.whole_song.unwrap_or(false),
+            stop_reason: StopReason::MaxSeconds,
+            mix: None,
+            ids: Vec::new(),
+        };
+        let mut stats = self.render(take, Some(source), controls, start, output)?;
+        stats.score = score;
+        stats.scoring = scoring;
+        stats.planning = planning;
+        Ok(stats)
+    }
+
+    /// Keep the sampled music fixed. Unspecified renderer settings come from the take.
+    pub fn replay(
+        &mut self,
+        mut take: Take,
+        controls: &Controls,
+        steps: Option<u8>,
+        output: impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<Stats> {
+        ensure!(self.usable, "reopen engine after an interrupted generation");
+        controls.validate_replay()?;
+        if let Some(steps) = steps {
+            ensure!((1..=100).contains(&steps), "solver steps must be 1..100");
+            take.steps = steps;
+        }
+        take.seed = controls.dit_seed.unwrap_or(take.seed);
+        take.sampler = controls.sampler.unwrap_or(take.sampler);
+        take.whole_song = controls.whole_song.unwrap_or(take.whole_song);
+        if let Some(caption) = &controls.dit_caption {
+            let saved = Controls {
+                voice: take.voice.clone(),
+                ..Default::default()
+            };
+            take.dit_caption = saved.with_voice(caption.trim()).into_owned();
+        }
+        self.render(take, None, controls, Instant::now(), output)
+    }
+
+    fn render(
+        &mut self,
+        mut take: Take,
+        source: Option<MusicInput>,
+        controls: &Controls,
+        start: Instant,
+        mut output: impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<Stats> {
         let condition_start = Instant::now();
-        let prefix = self.lm.encode(&plan.prefix)?;
-        let mut lyric = self.lm.encode(&plan.lyric)?;
+        let prompt = prompt::dit_prompt(&take.dit_caption, &take.metas);
+        let mut caption = encode(&self.tokenizer, &prompt)?;
+        ensure!(
+            caption.len() <= 512 || (take.voice.is_none() && controls.dit_caption.is_none()),
+            "explicit DiT prompt needs {} tokens including metadata (limit 512), shorten the caption or voice",
+            caption.len()
+        );
+        caption.truncate(512);
+        if controls.show_caption {
+            eprintln!("DiT caption | {}", take.dit_caption);
+        }
+        let mut lyric = encode(&self.tokenizer, &take.lyric)?;
         lyric.truncate(2048);
-        self.lm.park();
         self.audio.condition(caption, lyric)?;
         let conditioning = condition_start.elapsed();
         let mut timeline = Timeline::default();
-        let mut ids = Vec::with_capacity(WINDOW);
         let mut first = None;
         let mut dit = Duration::ZERO;
         let mut decoder = Duration::ZERO;
@@ -277,9 +389,10 @@ impl Engine {
             let latents = self.audio.denoise(
                 ids,
                 &timeline.reference,
-                controls.dit_seed.unwrap_or(song.seed),
-                steps,
-                controls.sampler.unwrap_or_default(),
+                take.seed,
+                take.steps.into(),
+                take.sampler,
+                take.whole_song,
             )?;
             dit += time.elapsed();
             let time = Instant::now();
@@ -287,45 +400,71 @@ impl Engine {
             decoder += time.elapsed();
             Ok(())
         };
-        let mut frames = 0;
-        // An interrupted generation may leave the recurrent state ahead of the published audio.
+        // A window ending exactly at the budget is final. At EOS its tail
+        // was still pending when the LM stopped, so replay must flush it too.
         self.usable = false;
         let music_start = Instant::now();
-        let stop_reason = self.lm.music(
-            &prefix,
-            budget,
-            song.seed.wrapping_add(1),
-            sampling.music,
-            |token, target| {
-                ids.push(token);
-                frames += 1;
-                if ids.len() == WINDOW {
-                    target.park();
-                    render(&ids, &mut timeline, frames == budget)?;
-                    ids.drain(..WINDOW - CONTEXT);
+        let mut offset = 0;
+        let generated = source.is_some();
+        let mut window =
+            |ids: &[i32], last: bool, target: Option<&mut target::Target>| -> Result<()> {
+                if !take.whole_song && ids.len() - offset == WINDOW {
+                    if let Some(target) = target {
+                        target.park();
+                    }
+                    render(&ids[offset..], &mut timeline, last)?;
+                    offset += WINDOW - CONTEXT;
                 }
                 Ok(())
-            },
-        )?;
+            };
+        if let Some(input) = source {
+            let lm = self.lm.as_mut().context("Qwen is not loaded")?;
+            take.ids.reserve(input.budget);
+            take.stop_reason = lm.music(
+                &input.prefix,
+                input.budget,
+                input.seed,
+                input.sampling,
+                |token, target| {
+                    take.ids.push(token);
+                    window(&take.ids, take.ids.len() == input.budget, Some(target))
+                },
+            )?;
+            lm.park();
+        } else if !take.whole_song {
+            for end in (WINDOW..=take.ids.len()).step_by(WINDOW - CONTEXT) {
+                window(
+                    &take.ids[..end],
+                    end == take.ids.len() && take.stop_reason == StopReason::MaxSeconds,
+                    None,
+                )?;
+            }
+        }
+        let frames = take.ids.len();
         ensure!(frames >= 2, "model ended before it generated enough music");
-        if ids.len() > timeline.reference.len() / DIM {
-            self.lm.park();
-            render(&ids, &mut timeline, true)?;
+        let rest = &take.ids[offset..];
+        if rest.len() > timeline.reference.len() / DIM {
+            render(rest, &mut timeline, true)?;
         } else {
             emit(&timeline.tail)?;
         }
-        let music = music_start.elapsed().saturating_sub(dit + decoder);
+        let music = if generated {
+            music_start.elapsed().saturating_sub(dit + decoder)
+        } else {
+            Duration::ZERO
+        };
         self.usable = true;
         Ok(Stats {
             frames,
-            stop_reason,
-            language: plan.language,
-            dit_caption: plan.dit_caption,
-            score,
-            scoring,
+            stop_reason: take.stop_reason,
+            language: take.language.clone(),
+            dit_caption: take.dit_caption.clone(),
+            take,
+            score: None,
+            scoring: Duration::ZERO,
             elapsed: start.elapsed(),
             first_pcm: first.context("no PCM produced")?,
-            planning,
+            planning: Duration::ZERO,
             conditioning,
             music,
             dit,

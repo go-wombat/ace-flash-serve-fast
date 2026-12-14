@@ -2,6 +2,7 @@ use crate::{DSpark, StageSampling, StopReason, target::Target};
 use anyhow::{Context, Result, anyhow, ensure};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokenizers::Tokenizer;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16,7 +17,7 @@ const SCORE_END: &str = "</abc>";
 pub struct Lm {
     target: Target,
     draft: Option<(DSpark, PathBuf)>,
-    tokenizer: Tokenizer,
+    tokenizer: Arc<Tokenizer>,
     context: usize,
     first: i32,
     last: i32,
@@ -25,11 +26,15 @@ pub struct Lm {
     think: i32,
 }
 impl Lm {
-    pub fn open(root: &Path, depth: u8, context: usize, offload: bool) -> Result<Self> {
+    pub fn open(
+        root: &Path,
+        depth: u8,
+        context: usize,
+        offload: bool,
+        tokenizer: Arc<Tokenizer>,
+    ) -> Result<Self> {
         ensure!((1..=3).contains(&depth), "invalid loop count");
         let dir = root.join("gguf");
-        let tokenizer =
-            Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| anyhow!("{e}"))?;
         let special = |s: &str| {
             tokenizer
                 .token_to_id(s)
@@ -64,14 +69,6 @@ impl Lm {
     pub fn park(&mut self) {
         self.target.park();
     }
-    pub fn encode(&self, text: &str) -> Result<Vec<i32>> {
-        let enc = self
-            .tokenizer
-            .encode(text, false)
-            .map_err(|e| anyhow!("{e}"))?;
-        Ok(enc.get_ids().iter().map(|&i| i as i32).collect())
-    }
-
     fn sample(
         &mut self,
         prefix: &[i32],
