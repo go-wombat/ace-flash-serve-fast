@@ -143,6 +143,7 @@ impl Audio {
         reference: &[f32],
         seed: u64,
         steps: usize,
+        sampler: crate::Sampler,
     ) -> Result<Vec<f32>> {
         ensure!(
             self.cached_condition.is_some()
@@ -170,7 +171,7 @@ impl Audio {
         let redo = (reference.len() / DIM).min(LOCK_BLEND);
         let locked = reference.len() - redo * DIM;
         let mut input = vec![0.; noise.len()];
-        let mut state = crate::solver::ab3(&noise, steps, shift, |x, t, velocity| {
+        let mut state = crate::solver::solve(sampler, &noise, steps, shift, |x, t, velocity| {
             input[..locked]
                 .iter_mut()
                 .zip(&reference[..locked])

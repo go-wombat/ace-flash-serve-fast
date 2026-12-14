@@ -1,13 +1,17 @@
 //! Local music generation with configurable weight placement.
 mod audio;
+mod controls;
 mod lm;
 mod prompt;
+mod sampling;
 mod solver;
 mod spectrum;
 mod target;
 
 use anyhow::{Context, Result, ensure};
 use audio::{Audio, CONTEXT, DIM, SAMPLES, WINDOW};
+pub use controls::{Controls, Sampler};
+pub use sampling::{Sampling, StageSampling};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -71,6 +75,8 @@ pub struct Stats {
     pub frames: usize,
     pub stop_reason: StopReason,
     pub language: String,
+    /// Final text sent to the DiT prompt encoder, excluding metadata.
+    pub dit_caption: String,
     /// Generated notation, without the model's wrapper tags.
     pub score: Option<String>,
     pub scoring: Duration,
@@ -153,6 +159,18 @@ impl Engine {
         song: Song<'_>,
         max_seconds: u32,
         abc: bool,
+        output: impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<Stats> {
+        self.generate_controlled(song, max_seconds, abc, &Controls::default(), output)
+    }
+
+    /// Controls are scoped to one request, including in a warm batch.
+    pub fn generate_controlled(
+        &mut self,
+        song: Song<'_>,
+        max_seconds: u32,
+        abc: bool,
+        controls: &Controls,
         mut output: impl FnMut(&[f32]) -> Result<()>,
     ) -> Result<Stats> {
         ensure!(self.usable, "reopen engine after an interrupted generation");
@@ -162,24 +180,37 @@ impl Engine {
                 && (1..=max_seconds).contains(&song.seconds),
             "invalid duration for this engine"
         );
-        ensure!((1..=64).contains(&song.steps), "solver steps must be 1..64");
+        controls.validate()?;
+        let steps = song.steps;
+        ensure!((1..=100).contains(&steps), "solver steps must be 1..100");
+        let sampling = controls.sampling.unwrap_or_default();
+        let abc = abc || controls.score.is_some();
         let start = Instant::now();
-        let chat = prompt::chat(song.prompt, song.lyrics, abc);
+        let caption = controls.with_voice(song.prompt);
+        if controls.voice.is_some() {
+            prompt::check_voice_caption(&caption)?;
+        }
+        let chat = prompt::chat(&caption, song.lyrics, abc);
         let chat_ids = self.lm.encode(&chat)?;
         let mut plan = None;
         let mut last_error = None;
         for i in 0..5 {
             match self
                 .lm
-                .plan(&chat_ids, song.seed.wrapping_add(i * 1_000_003))
+                .plan(
+                    &chat_ids,
+                    song.seed.wrapping_add(i * 1_000_003),
+                    sampling.plan,
+                )
                 .and_then(|p| {
                     prompt::Plan::from_generated(
                         &chat,
                         &p,
-                        song.prompt,
+                        &caption,
                         song.lyrics,
                         song.seconds,
                         song.language,
+                        controls,
                     )
                 }) {
                 Ok(p) => {
@@ -193,13 +224,27 @@ impl Engine {
             .ok_or_else(|| last_error.unwrap())
             .context("music planning failed")?;
         let planning = start.elapsed();
+        let mut caption = self.lm.encode(&plan.prompt)?;
+        ensure!(
+            caption.len() <= 512 || (controls.voice.is_none() && controls.dit_caption.is_none()),
+            "explicit DiT prompt needs {} tokens including metadata (limit 512), shorten the caption or voice",
+            caption.len()
+        );
+        caption.truncate(512);
+        if controls.show_caption {
+            eprintln!("DiT caption | {}", plan.dit_caption);
+        }
         let budget = max_seconds as usize * 25;
         let mut scoring = Duration::ZERO;
         let score = if abc {
             let started = Instant::now();
             plan.prefix.push_str("\n<abc>\n");
-            let input = self.lm.encode(&plan.prefix)?;
-            let score = self.lm.score(&input, song.seed, budget)?;
+            let score = if let Some(given) = &controls.score {
+                given.trim().to_owned()
+            } else {
+                let input = self.lm.encode(&plan.prefix)?;
+                self.lm.score(&input, song.seed, budget, sampling.abc)?
+            };
             plan.prefix.push_str(&score);
             plan.prefix.push_str("\n</abc>");
             scoring = started.elapsed();
@@ -210,9 +255,7 @@ impl Engine {
         plan.prefix.push_str("\n\n");
         let condition_start = Instant::now();
         let prefix = self.lm.encode(&plan.prefix)?;
-        let mut caption = self.lm.encode(&plan.prompt)?;
         let mut lyric = self.lm.encode(&plan.lyric)?;
-        caption.truncate(512);
         lyric.truncate(2048);
         self.lm.park();
         self.audio.condition(caption, lyric)?;
@@ -231,9 +274,13 @@ impl Engine {
         };
         let mut render = |ids: &[i32], timeline: &mut Timeline, final_window: bool| -> Result<()> {
             let time = Instant::now();
-            let latents = self
-                .audio
-                .denoise(ids, &timeline.reference, song.seed, song.steps)?;
+            let latents = self.audio.denoise(
+                ids,
+                &timeline.reference,
+                controls.dit_seed.unwrap_or(song.seed),
+                steps,
+                controls.sampler.unwrap_or_default(),
+            )?;
             dit += time.elapsed();
             let time = Instant::now();
             timeline.decode(&mut self.audio, &latents, final_window, &mut emit)?;
@@ -248,6 +295,7 @@ impl Engine {
             &prefix,
             budget,
             song.seed.wrapping_add(1),
+            sampling.music,
             |token, target| {
                 ids.push(token);
                 frames += 1;
@@ -272,6 +320,7 @@ impl Engine {
             frames,
             stop_reason,
             language: plan.language,
+            dit_caption: plan.dit_caption,
             score,
             scoring,
             elapsed: start.elapsed(),

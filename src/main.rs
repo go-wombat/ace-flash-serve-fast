@@ -1,4 +1,4 @@
-use ace_flash::{DSpark, Engine, Memory, Song, StopReason};
+use ace_flash::{Controls, DSpark, Engine, Memory, Sampler, Song, StopReason};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use hound::WavWriter;
@@ -31,7 +31,7 @@ struct Args {
     #[arg(required_unless_present_any = ["batch", "export_wav", "check_lyrics"], conflicts_with_all = ["batch", "export_wav"])]
     prompt: Option<String>,
     /// YAML list of songs or a mapping with memory settings and jobs
-    #[arg(long)]
+    #[arg(long, conflicts_with = "song_controls")]
     batch: Option<PathBuf>,
     #[arg(short, long, default_value = "song.wav")]
     output: PathBuf,
@@ -43,7 +43,7 @@ struct Args {
           value_parser=clap::value_parser!(u8).range(0..=100), conflicts_with_all=["raw","pcm_stdout"])]
     deshimmer: Option<u8>,
     /// Export a saved raw 48 kHz stereo float WAV without loading the models
-    #[arg(long, conflicts_with_all = ["batch", "pcm_stdout", "raw", "lyrics_file"])]
+    #[arg(long, conflicts_with_all = ["batch", "pcm_stdout", "raw", "lyrics_file", "song_controls"])]
     export_wav: Option<PathBuf>,
     /// Optional UTF-8 lyrics
     #[arg(long)]
@@ -63,14 +63,17 @@ struct Args {
     /// Hard stop in seconds. Set above --seconds to allow a natural ending
     #[arg(long, value_parser=clap::value_parser!(u32).range(1..=600))]
     max_seconds: Option<u32>,
-    #[arg(long, default_value_t = 42)]
-    seed: u64,
+    /// Use -1 to draw a fresh seed for each song
+    #[arg(long, default_value = "42", allow_negative_numbers = true, value_parser = parse_seed)]
+    seed: Seed,
+    #[command(flatten)]
+    controls: Controls,
     /// Number of recurrent LM passes per token
     #[arg(long,default_value_t=2,value_parser=clap::value_parser!(u8).range(1..=3))]
     depth: u8,
-    /// AB3 intervals (one extra forward evaluation for the midpoint startup)
-    #[arg(long,default_value_t=15,value_parser=clap::value_parser!(u8).range(1..=64))]
-    steps: u8,
+    /// Solver intervals (default 15 for AB3, 16 for Euler)
+    #[arg(long, value_parser=clap::value_parser!(u8).range(1..=100))]
+    steps: Option<u8>,
     /// Verify speculative music tokens from gguf/dspark.gguf
     #[arg(long, value_enum, env = "ACE_DSPARK", num_args=0..=1, require_equals=true, default_missing_value="auto")]
     dspark: Option<DSpark>,
@@ -87,6 +90,29 @@ struct Args {
     runtime: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(try_from = "i128")]
+struct Seed(Option<u64>);
+
+impl TryFrom<i128> for Seed {
+    type Error = &'static str;
+    fn try_from(value: i128) -> Result<Self, Self::Error> {
+        match value {
+            -1 => Ok(Self(None)),
+            n => Ok(Self(Some(
+                u64::try_from(n).map_err(|_| "seed must be -1 or a u64")?,
+            ))),
+        }
+    }
+}
+
+fn parse_seed(value: &str) -> Result<Seed> {
+    value
+        .parse::<i128>()?
+        .try_into()
+        .map_err(anyhow::Error::msg)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Job {
@@ -101,7 +127,10 @@ struct Job {
     abc: Option<bool>,
     seconds: Option<u32>,
     max_seconds: Option<u32>,
-    seed: Option<u64>,
+    seed: Option<Seed>,
+    steps: Option<u8>,
+    #[serde(flatten)]
+    controls: Controls,
 }
 
 impl Job {
@@ -191,6 +220,8 @@ fn main() -> Result<()> {
             seconds: None,
             max_seconds: None,
             seed: None,
+            steps: None,
+            controls: args.controls,
         }]
     };
     ensure!(!jobs.is_empty(), "empty batch");
@@ -198,6 +229,11 @@ fn main() -> Result<()> {
     let mut limit = 0;
     let mut paths = std::collections::HashSet::new();
     for mut job in jobs {
+        job.controls.validate()?;
+        ensure!(
+            job.steps.is_none_or(|v| (1..=100).contains(&v)),
+            "steps must be in 1..=100"
+        );
         if !job.pronunciation.is_empty() || args.check_lyrics {
             let text = job
                 .lyrics
@@ -216,11 +252,12 @@ fn main() -> Result<()> {
         }
         let (seconds, max_seconds) = job.timing(args.seconds, args.max_seconds)?;
         let mix = job.wav_mix(args.raw || args.pcm_stdout, args.deshimmer)?;
-        let abc = job.abc.unwrap_or(args.abc);
+        let abc = job.abc.unwrap_or(args.abc) || job.controls.score.is_some();
         ensure!(!job.prompt.trim().is_empty(), "empty music prompt");
         if !args.pcm_stdout {
             ensure!(parent(&job.output).is_dir(), "missing output directory");
-            let score = abc.then(|| job.output.with_extension("abc"));
+            let score =
+                (abc && job.controls.score.is_none()).then(|| job.output.with_extension("abc"));
             for path in std::iter::once(&job.output).chain(score.iter()) {
                 ensure!(
                     !path.try_exists()?,
@@ -269,17 +306,30 @@ fn main() -> Result<()> {
     }
     eprintln!("Loaded models in {:.2}s", started.elapsed().as_secs_f64());
     for (job, seconds, max_seconds, mix, abc) in queue {
+        let seed = job.seed.unwrap_or(args.seed).0.unwrap_or_else(|| {
+            let seed = u64::from(rand::random::<u32>());
+            eprintln!("Seed {seed}");
+            seed
+        });
         let song = Song {
             prompt: &job.prompt,
             lyrics: job.lyrics.as_deref().unwrap_or(""),
             seconds,
-            seed: job.seed.unwrap_or(args.seed),
+            seed,
             language: job.language.as_deref().or(args.language.as_deref()),
-            steps: args.steps.into(),
+            steps: job
+                .steps
+                .or(args.steps)
+                .unwrap_or(if job.controls.sampler == Some(Sampler::Euler) {
+                    16
+                } else {
+                    15
+                })
+                .into(),
         };
         let stats = if args.pcm_stdout {
             let mut out = BufWriter::new(io::stdout().lock());
-            engine.generate_with_options(song, max_seconds, abc, |pcm| {
+            engine.generate_controlled(song, max_seconds, abc, &job.controls, |pcm| {
                 for &s in pcm {
                     out.write_all(&s.to_le_bytes())?;
                 }
@@ -289,12 +339,13 @@ fn main() -> Result<()> {
         } else {
             let mut tmp = tempfile::NamedTempFile::new_in(parent(&job.output))?;
             let mut wav = WavWriter::new(BufWriter::new(tmp.as_file_mut()), export::RAW)?;
-            let stats = engine.generate_with_options(song, max_seconds, abc, |pcm| {
-                for &s in pcm {
-                    wav.write_sample(s)?;
-                }
-                Ok(())
-            })?;
+            let stats =
+                engine.generate_controlled(song, max_seconds, abc, &job.controls, |pcm| {
+                    for &s in pcm {
+                        wav.write_sample(s)?;
+                    }
+                    Ok(())
+                })?;
             wav.finalize()?;
             if let Some(mix) = mix {
                 export::save(tmp.path(), &job.output, mix)?;
@@ -302,7 +353,9 @@ fn main() -> Result<()> {
                 tmp.persist_noclobber(&job.output)
                     .context("could not save WAV")?;
             }
-            if let Some(score) = &stats.score {
+            if let Some(score) = &stats.score
+                && job.controls.score.is_none()
+            {
                 let path = job.output.with_extension("abc");
                 writeln!(fs::File::create_new(&path)?, "{score}")?;
                 eprintln!("{}", path.display());
@@ -342,6 +395,70 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controls_are_scoped_to_one_job_and_match_cli() -> Result<()> {
+        let jobs = read_batch(
+            "- {prompt: rock, output: a.wav, voice: bass, dit_caption: jazz, seed: -1, dit_seed: 73, sampler: euler, sampling: {music: {top_k: 200}}}\n\
+             - {prompt: rock, output: b.wav, seed: 18446744073709551615}",
+        )?.jobs;
+        let args = Args::try_parse_from([
+            "ace-flash",
+            "rock",
+            "--seed",
+            "-1",
+            "--voice",
+            "bass",
+            "--dit-caption",
+            "jazz",
+            "--dit-seed",
+            "73",
+            "--sampling",
+            "{music: {top_k: 200}}",
+            "--sampler",
+            "euler",
+        ])?;
+        for c in [&jobs[0].controls, &args.controls] {
+            assert_eq!(c.voice.as_deref(), Some("bass"));
+            assert_eq!(c.dit_caption.as_deref(), Some("jazz"));
+            assert_eq!(c.dit_seed, Some(73));
+            assert_eq!(c.sampler, Some(Sampler::Euler));
+            assert_eq!(c.sampling.unwrap().music.top_k, Some(200));
+            assert!(c.sampling.unwrap().plan.top_k.is_none());
+        }
+        assert!(args.seed.0.is_none() && jobs[0].seed.unwrap().0.is_none());
+        assert_eq!(jobs[1].seed.unwrap().0, Some(u64::MAX));
+        assert!(jobs[1].controls.voice.is_none() && jobs[1].controls.sampling.is_none());
+        assert!(Args::try_parse_from(["ace-flash", "--batch", "b", "--voice", "bass"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_controls_fail_before_loading_weights() {
+        for field in [
+            "voic: bass",
+            "voice: ' '",
+            "seed: -2",
+            "bpm: .nan",
+            "timesignature: 0",
+            "score: incomplete",
+            "sampling: {other: {}}",
+            "sampling: {music: {topk: 50}}",
+            "sampling: {abc: {window: 101}}",
+            "sampling: {plan: {temperature: .nan}}",
+            "sampling: {music: {penalty: 0.9}}",
+            "sampling: {music: {top_k: 0}}",
+            "sampling: {music: {top_p: 1.01}}",
+        ] {
+            let yaml = format!("- {{prompt: rock, output: a.wav, {field}}}");
+            assert!(
+                read_batch(&yaml)
+                    .and_then(|b| b.jobs[0].controls.validate())
+                    .is_err(),
+                "{field}"
+            );
+        }
+    }
 
     #[test]
     fn batch_accepts_lists_and_memory_settings() -> Result<()> {

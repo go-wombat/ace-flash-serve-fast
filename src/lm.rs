@@ -1,4 +1,4 @@
-use crate::{DSpark, StopReason, target::Target};
+use crate::{DSpark, StageSampling, StopReason, target::Target};
 use anyhow::{Context, Result, anyhow, ensure};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::path::{Path, PathBuf};
@@ -78,6 +78,7 @@ impl Lm {
         limit: usize,
         seed: u64,
         stage: Stage,
+        sampling: StageSampling,
         mut emit: impl FnMut(i32, &mut Target) -> Result<()>,
     ) -> Result<Option<i32>> {
         ensure!(
@@ -99,6 +100,11 @@ impl Lm {
                 50,
             ),
         };
+        let top_k = sampling.top_k.unwrap_or(top_k);
+        let top_p = sampling.top_p.unwrap_or(top_p);
+        let temperature = sampling.temperature.unwrap_or(temperature);
+        let penalty = sampling.penalty.unwrap_or(penalty);
+        let window = sampling.window.unwrap_or(window);
         let count = end - start + 1;
         // Keep enough candidates for every penalized ID and the non-music gap.
         let keep = (top_k + window) as i32 + if music { self.first - start } else { 0 };
@@ -255,7 +261,7 @@ impl Lm {
         }
         Ok(stop)
     }
-    pub fn plan(&mut self, prefix: &[i32], seed: u64) -> Result<String> {
+    pub fn plan(&mut self, prefix: &[i32], seed: u64, sampling: StageSampling) -> Result<String> {
         if let Some((_, path)) = &self.draft
             && !self.target.has_dspark()
         {
@@ -263,7 +269,7 @@ impl Lm {
             self.target.enable_dspark(path)?;
         }
         let mut ids = Vec::new();
-        let stop = self.sample(prefix, 1024, seed, Stage::Plan, |id, _| {
+        let stop = self.sample(prefix, 1024, seed, Stage::Plan, sampling, |id, _| {
             ids.push(id as u32);
             Ok(())
         })?;
@@ -281,7 +287,13 @@ impl Lm {
             .map_err(|e| anyhow!("{e}"))
     }
 
-    pub fn score(&mut self, prefix: &[i32], seed: u64, budget: usize) -> Result<String> {
+    pub fn score(
+        &mut self,
+        prefix: &[i32],
+        seed: u64,
+        budget: usize,
+        sampling: StageSampling,
+    ) -> Result<String> {
         // Leave the entire music budget and room to close and re-encode the score.
         let limit = self
             .context
@@ -289,7 +301,7 @@ impl Lm {
             .min(8192);
         ensure!(limit > 0, "no context left for an ABC score");
         let mut ids = Vec::new();
-        self.sample(prefix, limit, seed, Stage::Score, |id, _| {
+        self.sample(prefix, limit, seed, Stage::Score, sampling, |id, _| {
             ids.push(id as u32);
             Ok(())
         })?;
@@ -301,10 +313,11 @@ impl Lm {
         prefix: &[i32],
         limit: usize,
         seed: u64,
+        sampling: StageSampling,
         mut emit: impl FnMut(i32, &mut Target) -> Result<()>,
     ) -> Result<StopReason> {
         let first = self.first;
-        let stop = self.sample(prefix, limit, seed, Stage::Music, |id, target| {
+        let stop = self.sample(prefix, limit, seed, Stage::Music, sampling, |id, target| {
             emit(id - first, target)
         })?;
         Ok(if stop.is_some() {

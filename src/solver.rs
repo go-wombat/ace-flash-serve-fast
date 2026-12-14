@@ -1,5 +1,7 @@
-// Midpoint startup followed by variable-step Adams–Bashforth, with three reusable velocity buffers.
-pub fn ab3(
+use crate::Sampler;
+
+pub fn solve(
+    sampler: Sampler,
     noise: &[f32],
     steps: usize,
     shift: f32,
@@ -10,6 +12,19 @@ pub fn ab3(
         f64::from(shift) * u / (1. + (f64::from(shift) - 1.) * u)
     };
     let mut x = noise.to_vec();
+    if sampler == Sampler::Euler {
+        let mut velocity = vec![0.; x.len()];
+        for i in 0..steps {
+            let t = time(i);
+            predict(&x, t as f32, &mut velocity);
+            let dt = (t - time(i + 1)) as f32;
+            for (x, v) in x.iter_mut().zip(&velocity) {
+                *x -= dt * v;
+            }
+        }
+        return x;
+    }
+    // Midpoint startup followed by variable-step Adams–Bashforth.
     let mut v = [vec![0.; x.len()], vec![0.; x.len()], vec![0.; x.len()]];
     let mut mid = vec![0.; x.len()];
     for i in 0..steps {
@@ -53,11 +68,22 @@ pub fn ab3(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn euler_has_one_evaluation_per_step() {
+        let mut times = Vec::new();
+        let x = solve(Sampler::Euler, &[1.], 2, 1., |_, t, v| {
+            times.push(t);
+            v.fill(t);
+        });
+        assert_eq!(times, [1., 0.5]);
+        assert_eq!(x, [0.25]);
+    }
     #[test]
     fn integrates_linear_velocity_on_shifted_grid() {
         for shift in [0.7, 1., 2.5] {
             let mut nfe = 0;
-            let x = ab3(&[1., 2.], 15, shift, |_, t, out| {
+            let x = solve(Sampler::Ab3, &[1., 2.], 15, shift, |_, t, out| {
                 nfe += 1;
                 out.fill(2. * t + 1.);
             });

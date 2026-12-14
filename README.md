@@ -93,9 +93,16 @@ Save the YAML above as `jobs.yaml` and run `docker start -ai ace-flash < jobs.ya
 | `output` | Choose the WAV filename. |
 | `seconds` | Set the target song length from 1 to 600 seconds. Default 30. |
 | `max_seconds` | Let the song finish up to this limit. Defaults to `seconds`, up to 600. |
-| `seed` | Repeat a generation. Default 42. |
+| `seed` | Repeat a generation. Default 42. Use `-1` for a fresh seed printed in the log. |
 | `lyrics`, `language` | Add lyrics and use the same vocal language (e.g. `uk`) for the music plan and DiT. |
+| `voice` | Keep your vocal description and original prompt through planning, music generation and rendering. |
+| `dit_caption`, `dit_seed` | Change the final audio description or noise seed while keeping Qwen’s music tokens. |
+| `show_caption` | Print the final DiT description to stderr. |
+| `bpm`, `keyscale`, `timesignature` | Set tempo, key and beats per bar. These override the score and the model’s choices. |
 | `abc` | Set to `true` to compose melody and chords before generating audio. Saves `song.abc` alongside `song.wav`. Off by default. |
+| `score` | Reuse melody and chords from inline ABC. On the CLI, pass `--score song.abc`. |
+| `sampling` | Tune Qwen separately for `plan`, `abc` and `music`. |
+| `sampler`, `steps` | Choose `ab3` (15 steps) or `euler` (16 steps). Set 1–100 steps. |
 | `pronunciation` | Spell out numbers, abbreviations or tricky phrases in this song. Both stages receive the same text. |
 | `raw` | Set to `true` to save the original 32-bit float WAV. |
 | `deshimmer` | Set the repair mix for 24-bit WAVs. Default 100%. Use `0` to turn it off. |
@@ -103,6 +110,44 @@ Save the YAML above as `jobs.yaml` and run `docker start -ai ace-flash < jobs.ya
 For a three-minute song with room for an outro, use `seconds: 180` and `max_seconds: 240` (CLI `--seconds 180 --max-seconds 240`). The log shows `stop eos` when the model finishes or `stop max_seconds` when it hits the limit.
 
 Use `--abc --lyrics-file lyrics.txt --language uk` on the CLI. Switching ABC on can change the arrangement even with the same seed.
+
+### Direct the vocal
+
+Give the singer a register, texture and delivery. Keep instruments and style in `prompt`.
+
+```yaml
+jobs:
+  - prompt: Slow blues rock, sparse electric guitar and brushed drums
+    voice: Deep gravelly baritone, intimate verses and a growling chorus
+    language: en
+    seed: 241225
+    bpm: 105
+    keyscale: D minor
+    timesignature: 4
+    lyrics: |
+      [Verse 1]
+      At six they sent my brother down
+      At eight they sent his jacket back
+    output: blues.wav
+```
+
+For a different vocal take, change `voice`. To keep the composition and try a different mix, set `dit_caption` or `dit_seed`. A custom DiT caption still includes your `voice` description. Use `show_caption: true` to check it.
+
+<details>
+<summary>Qwen sampling defaults</summary>
+
+Set any of these fields per song. Omitted values keep their defaults.
+
+```yaml
+sampling:
+  plan:  {temperature: 1.0, top_k: 30,  top_p: 0.9,  penalty: 1.0,   window: 0}
+  abc:   {temperature: 0.7, top_k: 30,  top_p: 0.9,  penalty: 1.005, window: 100}
+  music: {temperature: 1.0, top_k: 100, top_p: 0.95, penalty: 1.2,   window: 50}
+```
+
+On the CLI, use `--voice "Warm alto, soft vibrato" --sampling '{music: {temperature: 1.08}}'`. The [ACE sampling ranges](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/54cc0996633b726a1d01c7cec9e05816ef9b758e/acemusic/options.py#L14-L25) apply to all three stages.
+
+</details>
 
 ### Preview lyrics
 
