@@ -104,6 +104,7 @@ Save the YAML above as `jobs.yaml` and run `docker start -ai ace-flash < jobs.ya
 | `vocal_octave` | Shift the ABC vocal melody by −2 to +2 octaves. Keeps chords and instruments in place. Generates ABC if needed. |
 | `whole_song` | Set to `true` to give DiT the entire song at every step. Uses more VRAM on long tracks. Streaming stays on by default. |
 | `save_tokens`, `load_tokens` | Save a take as a small `.ace` file and render it again without running Qwen. |
+| `retake`, `source_wav` | Reroll a phrase or replace words. Keep the original WAV byte-for-byte outside the selection. |
 | `sampling` | Tune Qwen separately for `plan`, `abc` and `music`. |
 | `sampler`, `steps` | Choose `ab3` (15 steps) or `euler` (16 steps). Set 1–100 steps. |
 | `pronunciation` | Spell out numbers, abbreviations or tricky phrases in this song. Both stages receive the same text. |
@@ -155,6 +156,27 @@ YAML
 ```
 
 On the CLI, use `--save-tokens blues.ace` and `--load-tokens blues.ace -o repeat.wav`. Override `sampler`, `steps` or `deshimmer` per render. A custom DiT caption keeps your `voice` description. Use `show_caption: true` to check it.
+
+### Fix one line
+
+Pick a phrase in seconds. Qwen rewrites only the selected tokens. DiT hears both sides, then the engine blends up to 40 ms inside each edge. Everything before and after the edit stays byte-identical.
+
+```yaml
+- load_tokens: blues.ace
+  retake:
+    start: 4.42
+    end: 8.98
+    seed: 241226
+    replace: {from: jacket, to: letter}
+  output: letter.wav
+  save_tokens: letter.ace
+```
+
+Keep the original WAV beside its `.ace` file or set `source_wav`. Select at least 80 ms. Use a unique phrase in `from` and a similar rhythm in `to`. Omit `replace` for another performance of the same words.
+
+On the CLI, use `--load-tokens blues.ace --retake '{start: 4.42, end: 8.98, seed: 7}' -o alternate.wav`. To replay the saved edit without Qwen, use `--load-tokens letter.ace --source-wav blues.wav -o repeat-letter.wav`. To edit it again, start from `letter.ace` and `letter.wav`.
+
+New takes store the original music prompt, score and sampling settings. For older files, the engine rebuilds a plan from the saved DiT description. Supply the original ABC in `retake.score` if available.
 
 <details>
 <summary>Qwen sampling defaults</summary>

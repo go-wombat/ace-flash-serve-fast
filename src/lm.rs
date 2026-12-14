@@ -10,6 +10,8 @@ enum Stage {
     Plan,
     Score,
     Music,
+    // Number of music tokens already supplied at the end of the prefix.
+    Retake(usize),
 }
 
 const SCORE_END: &str = "</abc>";
@@ -82,12 +84,12 @@ impl Lm {
             !prefix.is_empty() && prefix.len() + limit <= self.context,
             "prompt exceeds context"
         );
-        let music = stage == Stage::Music;
+        let music = matches!(stage, Stage::Music | Stage::Retake(_));
         // ACE's score uses ordinary text only, including the multi-token closing tag.
         let (start, end, top_k, top_p, temperature, penalty, window) = match stage {
             Stage::Plan => (0, self.first - 1, 30, 0.9, 1.0, 1.0, 0),
             Stage::Score => (0, self.eos - 1, 30, 0.9, 0.7, 1.005, 100),
-            Stage::Music => (
+            Stage::Music | Stage::Retake(_) => (
                 self.eos.min(self.end).min(self.first),
                 self.last,
                 100,
@@ -113,7 +115,16 @@ impl Lm {
             self.target.forward(chunk, start, count, keep)?;
         }
         let mut rng = StdRng::seed_from_u64(seed);
+        // A retake must fill exactly the hole even if EOS has high probability.
+        // Include the retained codes in the penalty window, never emit them twice.
+        let fixed = matches!(stage, Stage::Retake(_));
+        let retained = match stage {
+            Stage::Retake(n) => n.min(window),
+            _ => 0,
+        };
+        let limit = limit + retained;
         let mut history = Vec::with_capacity(limit);
+        history.extend_from_slice(&prefix[prefix.len() - retained..]);
         let mut candidates = Vec::with_capacity(keep as usize);
         // Speculation never draws from the target RNG. Only committed output
         // advances the same nucleus sampler used for one-token decoding.
@@ -124,7 +135,7 @@ impl Lm {
             for (&offset, &score) in ids.iter().zip(&target.logits[from..]) {
                 let id = start + offset;
                 if !score.is_finite()
-                    || (music && id < self.first && id != self.eos && id != self.end)
+                    || (music && id < self.first && (fixed || (id != self.eos && id != self.end)))
                 {
                     continue;
                 }
@@ -305,6 +316,32 @@ impl Lm {
         let text = self.decode(&ids)?;
         crate::prompt::finish_score(&text)
     }
+    pub fn retake(
+        &mut self,
+        mut prefix: Vec<i32>,
+        left: &[i32],
+        length: usize,
+        seed: u64,
+        sampling: StageSampling,
+    ) -> Result<Vec<i32>> {
+        let first = self.first;
+        prefix.extend(left.iter().map(|&code| first + code));
+        let mut codes = Vec::with_capacity(length);
+        self.sample(
+            &prefix,
+            length,
+            seed,
+            Stage::Retake(left.len()),
+            sampling,
+            |id, _| {
+                codes.push(id - first);
+                Ok(())
+            },
+        )?;
+        ensure!(codes.len() == length, "incomplete music retake");
+        Ok(codes)
+    }
+
     pub fn music(
         &mut self,
         prefix: &[i32],

@@ -10,7 +10,7 @@ pub struct Sampling {
     pub music: StageSampling,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StageSampling {
     pub temperature: Option<f32>,

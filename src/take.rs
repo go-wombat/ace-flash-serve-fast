@@ -1,6 +1,9 @@
 //! Versioned replay file. Little-endian header length, UTF-8 YAML,
 //! one u16 per music frame and a checksum over the complete payload.
-use crate::{Sampler, StopReason};
+use crate::{
+    Sampler, StopReason,
+    retake::{MusicContext, Splice},
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -25,6 +28,13 @@ pub struct Take {
     pub(crate) stop_reason: StopReason,
     /// Deshimmer percentage for 24-bit WAV, or None for raw float.
     pub mix: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) context: Option<MusicContext>,
+    /// Exact PCM selection and checksum of the original WAV for an edited take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub splice: Option<Splice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wav_checksum: Option<u64>,
     #[serde(skip)]
     pub(crate) ids: Vec<i32>,
 }
@@ -36,7 +46,17 @@ fn checksum(bytes: &[u8]) -> u64 {
 }
 
 impl Take {
+    pub fn frames(&self) -> usize {
+        self.ids.len()
+    }
+
     fn validate(&self) -> Result<()> {
+        if let Some(context) = &self.context {
+            context.validate()?;
+        }
+        if let Some(edit) = &self.splice {
+            edit.validate(self.frames())?;
+        }
         ensure!(
             (2..=15000).contains(&self.ids.len())
                 && self.ids.iter().all(|i| (0..32768).contains(i)),
@@ -123,6 +143,9 @@ mod tests {
             whole_song: true,
             stop_reason: StopReason::EndToken,
             mix: Some(70),
+            context: None,
+            splice: None,
+            wav_checksum: None,
             ids: vec![0, 123, 32767],
         };
         take.save(&path)?;

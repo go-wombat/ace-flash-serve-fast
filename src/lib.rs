@@ -4,6 +4,7 @@ mod controls;
 mod lm;
 mod octave;
 mod prompt;
+mod retake;
 mod sampling;
 mod solver;
 mod spectrum;
@@ -13,6 +14,7 @@ mod target;
 use anyhow::{Context, Result, ensure};
 use audio::{Audio, CONTEXT, DIM, SAMPLES, WINDOW};
 pub use controls::{Controls, Sampler};
+pub use retake::{Replacement, Retake, Splice};
 pub use sampling::{Sampling, StageSampling};
 use std::path::Path;
 use std::sync::Arc;
@@ -313,6 +315,12 @@ impl Engine {
             whole_song: controls.whole_song.unwrap_or(false),
             stop_reason: StopReason::MaxSeconds,
             mix: None,
+            context: Some(retake::MusicContext {
+                prefix: plan.prefix,
+                sampling: sampling.music,
+            }),
+            splice: None,
+            wav_checksum: None,
             ids: Vec::new(),
         };
         let mut stats = self.render(take, Some(source), controls, start, output)?;

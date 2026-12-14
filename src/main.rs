@@ -1,4 +1,4 @@
-use ace_flash::{Controls, DSpark, Engine, Memory, Sampler, Song, StopReason, Take};
+use ace_flash::{Controls, DSpark, Engine, Memory, Retake, Sampler, Song, StopReason, Take};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use hound::WavWriter;
@@ -13,6 +13,7 @@ use std::{
 mod deshimmer;
 mod export;
 mod lyrics;
+mod splice;
 
 const DEFAULT_DESHIMMER: u8 = 100;
 
@@ -38,9 +39,15 @@ struct Args {
     /// Save music tokens and render settings to a .ace file
     #[arg(long, conflicts_with_all=["batch","export_wav","check_lyrics"])]
     save_tokens: Option<PathBuf>,
-    /// Render a .ace file without loading the music LM
+    /// Render a .ace file. Only a new retake needs the music LM
     #[arg(long, conflicts_with_all=["prompt","batch","export_wav","check_lyrics","lyrics_file","language","abc","seconds","max_seconds","seed","depth"])]
     load_tokens: Option<PathBuf>,
+    /// Regenerate a fixed interval, e.g. '{start: 4.42, end: 8.98, seed: 7}'
+    #[arg(long, requires="load_tokens", conflicts_with_all=["prompt","batch","export_wav","check_lyrics","pcm_stdout"], value_parser=parse_retake)]
+    retake: Option<Retake>,
+    /// Original WAV for editing or replaying a splice
+    #[arg(long, requires="load_tokens", conflicts_with_all=["prompt","batch","export_wav","check_lyrics","pcm_stdout"])]
+    source_wav: Option<PathBuf>,
     /// Keep the decoder's original 32-bit float WAV instead of the ACE 24-bit export
     #[arg(long, conflicts_with = "pcm_stdout")]
     raw: bool,
@@ -112,6 +119,12 @@ impl TryFrom<i128> for Seed {
     }
 }
 
+fn parse_retake(value: &str) -> Result<Retake> {
+    let r: Retake = serde_yaml_ng::from_str(value)?;
+    r.selection(15000, 0)?;
+    Ok(r)
+}
+
 fn parse_seed(value: &str) -> Result<Seed> {
     value
         .parse::<i128>()?
@@ -126,6 +139,8 @@ struct Job {
     prompt: String,
     save_tokens: Option<PathBuf>,
     load_tokens: Option<PathBuf>,
+    retake: Option<Retake>,
+    source_wav: Option<PathBuf>,
     output: PathBuf,
     raw: Option<bool>,
     deshimmer: Option<u8>,
@@ -222,6 +237,8 @@ fn main() -> Result<()> {
             output: args.output,
             save_tokens: args.save_tokens,
             load_tokens: args.load_tokens,
+            retake: args.retake,
+            source_wav: args.source_wav,
             raw: None,
             deshimmer: None,
             lyrics: args.lyrics_file.map(fs::read_to_string).transpose()?,
@@ -241,6 +258,10 @@ fn main() -> Result<()> {
     let mut saved = std::collections::HashSet::new();
     let mut paths = std::collections::HashSet::new();
     for mut job in jobs {
+        ensure!(
+            job.load_tokens.is_some() || (job.retake.is_none() && job.source_wav.is_none()),
+            "retake and source_wav require load_tokens"
+        );
         let take = if let Some(path) = &job.load_tokens {
             job.controls.validate_replay()?;
             ensure!(
@@ -291,7 +312,27 @@ fn main() -> Result<()> {
                 continue;
             }
         }
-        let (seconds, max_seconds) = if job.load_tokens.is_some() {
+        if let Some(request) = &job.retake {
+            request.selection(take.as_ref().map_or(15000, Take::frames), 0)?;
+            if job.source_wav.is_none() {
+                job.source_wav = job.load_tokens.as_ref().map(|p| p.with_extension("wav"));
+            }
+        } else if let Some(take) = &take {
+            ensure!(
+                take.splice.is_some() == job.source_wav.is_some(),
+                "replaying a spliced take requires source_wav, ordinary replays omit it"
+            );
+        }
+        if let Some(path) = &job.source_wav {
+            ensure!(
+                path.is_file() || paths.contains(path),
+                "missing original WAV: {}",
+                path.display()
+            );
+        }
+        let (seconds, max_seconds) = if let Some(request) = &job.retake {
+            (0, request.end.ceil() as u32)
+        } else if job.load_tokens.is_some() {
             (0, 0)
         } else {
             job.timing(args.seconds, args.max_seconds)?
@@ -358,7 +399,7 @@ fn main() -> Result<()> {
     };
     eprintln!("Loaded models in {:.2}s", started.elapsed().as_secs_f64());
     for (job, seconds, max_seconds, mix, abc, take) in queue {
-        let take = match (&job.load_tokens, take) {
+        let mut take = match (&job.load_tokens, take) {
             (Some(path), None) => Some(Take::load(path)?),
             (_, take) => take,
         };
@@ -374,6 +415,36 @@ fn main() -> Result<()> {
             }
             _ => mix,
         };
+        let mut source = None;
+        let mut editing = None;
+        if let Some(take) = &mut take {
+            if let Some(path) = &job.source_wav {
+                let src = splice::Source::open(path, take.frames(), mix.is_none())
+                    .with_context(|| format!("source WAV {}", path.display()))?;
+                if let Some(request) = &job.retake {
+                    editing = Some(engine.retake(take, request, src.checksum)?);
+                }
+                let edit = take
+                    .splice
+                    .context("source_wav requires a retake or a spliced file")?;
+                ensure!(
+                    edit.source_checksum == src.checksum,
+                    "source WAV checksum mismatch"
+                );
+                eprintln!(
+                    "Splice | samples {}..{} | music tokens {:?}",
+                    edit.start,
+                    edit.end,
+                    edit.tokens()
+                );
+                source = Some((src, edit));
+            } else {
+                ensure!(
+                    take.splice.is_none(),
+                    "replaying a spliced take requires source_wav"
+                );
+            }
+        }
         let generate = |out: &mut dyn FnMut(&[f32]) -> Result<()>| {
             if let Some(take) = take {
                 return engine.replay(take, &job.controls, job.steps.or(args.steps), out);
@@ -413,7 +484,7 @@ fn main() -> Result<()> {
         } else {
             let mut tmp = tempfile::NamedTempFile::new_in(parent(&job.output))?;
             let mut wav = WavWriter::new(BufWriter::new(tmp.as_file_mut()), export::RAW)?;
-            let stats = generate(&mut |pcm| {
+            let mut stats = generate(&mut |pcm| {
                 for &s in pcm {
                     wav.write_sample(s)?;
                 }
@@ -421,11 +492,16 @@ fn main() -> Result<()> {
             })?;
             wav.finalize()?;
             if let Some(mix) = mix {
-                export::save(tmp.path(), &job.output, mix)?;
-            } else {
-                tmp.persist_noclobber(&job.output)
-                    .context("could not save WAV")?;
+                tmp = export::master(tmp.path(), &job.output, mix)?;
             }
+            if let Some((src, edit)) = source {
+                src.apply(tmp.as_file_mut(), edit)?;
+            }
+            if job.save_tokens.is_some() {
+                stats.take.wav_checksum = Some(splice::checksum(tmp.as_file_mut())?);
+            }
+            tmp.persist_noclobber(&job.output)
+                .context("could not save WAV")?;
             if let Some(score) = &stats.score
                 && (job.controls.score.is_none() || job.controls.vocal_octave != 0)
             {
@@ -437,6 +513,9 @@ fn main() -> Result<()> {
             stats
         };
         if let Some(path) = &job.save_tokens {
+            if args.pcm_stdout {
+                stats.take.wav_checksum = None;
+            }
             stats.take.mix = mix;
             stats.take.save(path)?;
             eprintln!("{} | {} music tokens", path.display(), stats.frames);
@@ -454,7 +533,11 @@ fn main() -> Result<()> {
             StopReason::EndToken => "eos",
             StopReason::MaxSeconds => "max_seconds",
         };
-        let music = if job.load_tokens.is_some() {
+        let music = if let Some(time) = editing {
+            stats.elapsed += time;
+            stats.first_pcm += time;
+            format!("retake {:.2}s", time.as_secs_f64())
+        } else if job.load_tokens.is_some() {
             "skipped".to_string()
         } else {
             eprintln!("Target {seconds}s | limit {max_seconds}s | stop {reason}");
@@ -540,6 +623,37 @@ mod tests {
         let jobs=read_batch("- {load_tokens: a.ace, output: b.wav, whole_song: true}\n- {load_tokens: a.ace, output: c.wav, vocal_octave: 1}")?.jobs;
         assert!(jobs[0].controls.validate_replay().is_ok());
         assert!(jobs[1].controls.validate_replay().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn retake_uses_the_same_range_and_words_in_cli_and_batch() -> Result<()> {
+        let value = "{start: 4.42, end: 8.98, seed: 7, replace: {from: jacket, to: letter}}";
+        let args =
+            Args::try_parse_from(["ace-flash", "--load-tokens", "a.ace", "--retake", value])?;
+        let batch = read_batch(&format!(
+            "- load_tokens: a.ace\n  retake: {value}\n  output: new.wav"
+        ))?;
+        for r in [
+            args.retake.as_ref().unwrap(),
+            batch.jobs[0].retake.as_ref().unwrap(),
+        ] {
+            assert_eq!(r.selection(921, 0)?.tokens(), 110..225);
+            assert_eq!(r.replace.as_ref().unwrap().to, "letter");
+        }
+        assert!(Args::try_parse_from(["ace-flash", "rock", "--retake", value]).is_err());
+        assert!(
+            Args::try_parse_from([
+                "ace-flash",
+                "--load-tokens",
+                "a.ace",
+                "--retake",
+                value,
+                "--pcm-stdout"
+            ])
+            .is_err()
+        );
+        assert!(parse_retake("{start: 0, end: 0.02, seed: 7}").is_err());
         Ok(())
     }
 

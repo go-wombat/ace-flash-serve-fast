@@ -15,6 +15,13 @@ pub const RAW: WavSpec = WavSpec {
 };
 
 pub fn save(input: &Path, output: &Path, mix: u8) -> Result<()> {
+    let tmp = master(input, output, mix)?;
+    tmp.persist_noclobber(output)
+        .context("could not save 24-bit WAV")?;
+    Ok(())
+}
+
+pub fn master(input: &Path, output: &Path, mix: u8) -> Result<tempfile::NamedTempFile> {
     ensure!(
         !output.exists(),
         "output already exists: {}",
@@ -35,14 +42,12 @@ pub fn save(input: &Path, output: &Path, mix: u8) -> Result<()> {
     let start = Instant::now();
     let mut tmp = tempfile::NamedTempFile::new_in(super::parent(output))?;
     let gain = render(&mut wav, BufWriter::new(tmp.as_file_mut()))?;
-    tmp.persist_noclobber(output)
-        .context("could not save 24-bit WAV")?;
     eprintln!(
         "ACE 24-bit WAV | gain {:+.2} dB | export {:.2}s",
         20. * gain.log10(),
         start.elapsed().as_secs_f64()
     );
-    Ok(())
+    Ok(tmp)
 }
 
 const HOP: usize = 4800;
