@@ -18,7 +18,7 @@ ENTRYPOINT ["/src/scripts/prepare-weights.sh"]
 
 FROM toolchain AS build
 COPY Cargo.toml Cargo.lock build.rs ./
-COPY dist/licenses/Deshimmer.txt /out/licenses/Deshimmer.txt
+COPY dist/licenses/ /out/licenses/
 COPY native native
 COPY src src
 ARG CUDA_ARCH=120

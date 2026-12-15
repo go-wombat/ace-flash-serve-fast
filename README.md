@@ -1,8 +1,8 @@
 ![ace-flash-serve-fast · 3.62× real time in fast · 69% less VRAM in minimal vs ACE startup](docs/banner.png)
 
-A fast Rust and CUDA engine for [ACE Music V1 Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash) on NVIDIA GPUs.
+A Rust and CUDA music engine for [ACE Music V1 Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash) and [YuE2-3B](#yue2) on NVIDIA GPUs.
 
-Full songs from a prompt or your own lyrics. Up to 10 minutes of 48 kHz stereo, streamed as you generate. One Docker image. No Python or PyTorch required at runtime.
+Full songs from a prompt or your own lyrics. Stream up to 10 minutes with ACE or compose an editable score with YuE2. Both output 48 kHz stereo. One binary, one Docker image. No Python or PyTorch required at runtime.
 
 **[3.62× real time](#speed) in `fast`. [69% less VRAM](#gpu-memory) in `minimal`.**
 
@@ -82,6 +82,33 @@ jobs:
     output: jazz.wav
 YAML
 ```
+
+## YuE2
+
+Use the [YuE2-3B](https://huggingface.co/m-a-p/YuE2-3B) Q8 model and FP32 decoder in the same container. Run `scripts/prepare-yue2.sh` once to download the [two GGUF files](https://huggingface.co/Serveurperso/YuE2-GGUF) into `.runtime/gguf` (4.34 GB). For a YuE2-only setup, replace `scripts/prepare-weights.sh` in Quick start with that command.
+
+```sh
+docker start -ai ace-flash <<'YAML'
+model: yue2
+jobs:
+  - prompt: Acoustic soul, warm upright bass, slow brushed drums
+    voice: Clear alto, close to the microphone
+    seed: 241225
+    max_seconds: 90
+    output: morning.wav
+    lyrics: |
+      [Verse]
+      I left the kitchen window wide
+      To let the morning drift inside
+YAML
+```
+
+Edit `morning.abc` and pass it back as `score: |` in YAML or `--score morning.abc` on the CLI. YuE2 follows a supplied score directly. Otherwise it writes one first.
+
+- Set `model` once per batch or pass `--model yue2`. Omit it for ACE.
+- YuE2 uses the same seed for tokens and acoustic noise. It stops at the end token or `max_seconds` (up to 360). Without a cap it uses `seconds`, default 30. The default solver takes 32 midpoint steps.
+- The [native YuE2 backend](https://github.com/ServeurpersoCom/yue2.cpp) releases weights between stages. Audio is available after synthesis. WAV, Deshimmer and raw PCM use the shared Rust output path.
+- Put vocal language in the lyrics or style. ACE token files, DSpark, DiT controls and memory presets are ACE-specific.
 
 ## API
 
@@ -252,3 +279,5 @@ Run `scripts/prepare-weights.sh --dspark` once for the optional 351 MiB drafter.
 ## License
 
 The [ACE Music V1 Flash license](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/5d871e92f030e22ff9f2f8b1c61c78ffc7de6549/LICENSE) covers the model weights. [Upstream code licenses](dist/licenses), including [Deshimmer's MIT license](dist/licenses/Deshimmer.txt), ship in the Docker image.
+
+[YuE2 weights](https://huggingface.co/m-a-p/YuE2-3B) are licensed under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/).

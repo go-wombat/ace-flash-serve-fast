@@ -14,10 +14,13 @@ fn main() {
     let deps = root.join(".runtime/src");
     assert!(
         deps.join("ace/src/cpp/src/dit.h").is_file()
-            && deps.join("llama/ggml/CMakeLists.txt").is_file(),
+            && deps.join("llama/ggml/CMakeLists.txt").is_file()
+            && deps.join("yue2/src/pipeline.h").is_file(),
         "run scripts/fetch-sources.sh first to fetch the pinned native sources"
     );
     println!("cargo:rerun-if-changed=.runtime/src/ace/src/cpp/src");
+    println!("cargo:rerun-if-changed=.runtime/src/yue2/src");
+    println!("cargo:rerun-if-changed=.runtime/src/yue2/vendor/yyjson");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-env-changed=ACE_CMAKE_BUILD_DIR");
     let build = env::var_os("ACE_CMAKE_BUILD_DIR")
@@ -31,6 +34,7 @@ fn main() {
         .arg(&build)
         .arg(format!("-DLLAMA_DIR={}", deps.join("llama").display()))
         .arg(format!("-DACE_DIR={}", deps.join("ace").display()))
+        .arg(format!("-DYUE_DIR={}", deps.join("yue2").display()))
         .arg(format!(
             "-DCMAKE_ARCHIVE_OUTPUT_DIRECTORY={}",
             lib.display()

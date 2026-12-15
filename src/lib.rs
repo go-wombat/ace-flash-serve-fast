@@ -10,6 +10,7 @@ mod solver;
 mod spectrum;
 mod take;
 mod target;
+pub mod yue2;
 
 use anyhow::{Context, Result, ensure};
 use audio::{Audio, CONTEXT, DIM, SAMPLES, WINDOW};

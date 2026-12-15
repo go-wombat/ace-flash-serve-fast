@@ -22,12 +22,23 @@ unsafe extern "C" {
     fn ace_cuda_blocking_wait();
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Model {
+    #[default]
+    Ace,
+    Yue2,
+}
+
 #[derive(Parser)]
 #[command(
     version,
-    about = "Generate 48 kHz stereo music locally with ACE Music V1 Flash"
+    about = "Generate 48 kHz stereo music locally with ACE Music V1 Flash or YuE2"
 )]
 struct Args {
+    /// Select the generation model for the entire invocation (default ace)
+    #[arg(long, value_enum)]
+    model: Option<Model>,
     /// Description of the music
     #[arg(required_unless_present_any = ["batch", "export_wav", "check_lyrics", "load_tokens"], conflicts_with_all = ["batch", "export_wav"])]
     prompt: Option<String>,
@@ -70,7 +81,7 @@ struct Args {
     /// Compose melody and chords before audio. Save the score next to the WAV
     #[arg(long, conflicts_with = "export_wav")]
     abc: bool,
-    /// Target length in the song plan
+    /// ACE target length or YuE2 duration cap when --max-seconds is omitted
     #[arg(long,default_value_t=30,value_parser=clap::value_parser!(u32).range(1..=600))]
     seconds: u32,
     /// Hard stop in seconds. Set above --seconds to allow a natural ending
@@ -81,10 +92,10 @@ struct Args {
     seed: Seed,
     #[command(flatten)]
     controls: Controls,
-    /// Number of recurrent LM passes per token
-    #[arg(long,default_value_t=2,value_parser=clap::value_parser!(u8).range(1..=3))]
-    depth: u8,
-    /// Solver intervals (default 15 for AB3, 16 for Euler)
+    /// ACE recurrent LM passes per token (default 2)
+    #[arg(long,value_parser=clap::value_parser!(u8).range(1..=3))]
+    depth: Option<u8>,
+    /// Solver intervals (ACE 15 for AB3 or 16 for Euler, YuE2 32 midpoint steps)
     #[arg(long, value_parser=clap::value_parser!(u8).range(1..=100))]
     steps: Option<u8>,
     /// Verify speculative music tokens from gguf/dspark.gguf
@@ -106,6 +117,16 @@ struct Args {
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(try_from = "i128")]
 struct Seed(Option<u64>);
+
+impl Seed {
+    fn resolve(self) -> u64 {
+        self.0.unwrap_or_else(|| {
+            let seed = u64::from(rand::random::<u32>());
+            eprintln!("Seed {seed}");
+            seed
+        })
+    }
+}
 
 impl TryFrom<i128> for Seed {
     type Error = &'static str;
@@ -183,6 +204,7 @@ impl Job {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Batch {
+    model: Option<Model>,
     #[serde(default)]
     check_lyrics: bool,
     dspark: Option<DSpark>,
@@ -195,6 +217,7 @@ fn read_batch(input: &str) -> Result<Batch> {
     let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(input)?;
     if value.is_sequence() {
         return Ok(Batch {
+            model: None,
             check_lyrics: false,
             dspark: None,
             memory: None,
@@ -209,6 +232,52 @@ fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
+}
+
+fn render_audio<T>(
+    path: &Path,
+    pcm_stdout: bool,
+    mix: Option<u8>,
+    generate: impl FnOnce(&mut dyn FnMut(&[f32]) -> Result<()>) -> Result<T>,
+) -> Result<(T, Option<tempfile::NamedTempFile>)> {
+    if pcm_stdout {
+        let mut out = BufWriter::new(io::stdout().lock());
+        let stats = generate(&mut |pcm| {
+            for &s in pcm {
+                out.write_all(&s.to_le_bytes())?;
+            }
+            out.flush()?;
+            Ok(())
+        })?;
+        return Ok((stats, None));
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(parent(path))?;
+    let mut wav = WavWriter::new(BufWriter::new(tmp.as_file_mut()), export::RAW)?;
+    let stats = generate(&mut |pcm| {
+        for &s in pcm {
+            wav.write_sample(s)?;
+        }
+        Ok(())
+    })?;
+    wav.finalize()?;
+    if let Some(mix) = mix {
+        tmp = export::master(tmp.path(), path, mix)?;
+    }
+    Ok((stats, Some(tmp)))
+}
+
+fn persist_wav(tmp: tempfile::NamedTempFile, job: &Job, score: Option<&str>) -> Result<()> {
+    tmp.persist_noclobber(&job.output)
+        .context("could not save WAV")?;
+    if let Some(score) = score
+        && (job.controls.score.is_none() || job.controls.vocal_octave != 0)
+    {
+        let path = job.output.with_extension("abc");
+        writeln!(fs::File::create_new(&path)?, "{score}")?;
+        eprintln!("{}", path.display());
+    }
+    eprintln!("{}", job.output.display());
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -226,6 +295,11 @@ fn main() -> Result<()> {
             "specify lyrics per song in batch mode"
         );
         let batch = read_batch(&fs::read_to_string(batch)?)?;
+        ensure!(
+            args.model.is_none() || batch.model.is_none() || args.model == batch.model,
+            "conflicting CLI and batch models"
+        );
+        args.model = batch.model.or(args.model);
         args.check_lyrics |= batch.check_lyrics;
         args.dspark = batch.dspark.or(args.dspark);
         args.memory = batch.memory.unwrap_or(args.memory);
@@ -253,11 +327,37 @@ fn main() -> Result<()> {
         }]
     };
     ensure!(!jobs.is_empty(), "empty batch");
+    let model = args.model.unwrap_or_default();
+    if model == Model::Yue2 {
+        ensure!(
+            args.dspark.is_none()
+                && args.depth.is_none()
+                && args.memory == Memory::Gpu
+                && args.ram_layers.is_none(),
+            "YuE2 automatically evicts each stage. Omit ACE depth, DSpark and DiT memory controls"
+        );
+    }
     let mut queue = Vec::with_capacity(jobs.len());
     let mut limit = 0;
     let mut saved = std::collections::HashSet::new();
     let mut paths = std::collections::HashSet::new();
     for mut job in jobs {
+        if model == Model::Yue2 {
+            ensure!(
+                job.load_tokens.is_none() && job.save_tokens.is_none(),
+                "YuE2 accepts ABC scores, not ACE token files"
+            );
+            ensure!(
+                job.language.is_none() && args.language.is_none(),
+                "YuE2 takes the language from the lyrics and style"
+            );
+            let (_, cap) = job.timing(args.seconds, args.max_seconds)?;
+            ace_flash::yue2::validate(
+                &job.controls,
+                cap,
+                job.seed.unwrap_or(args.seed).0.unwrap_or(0),
+            )?;
+        }
         ensure!(
             job.load_tokens.is_some() || (job.retake.is_none() && job.source_wav.is_none()),
             "retake and source_wav require load_tokens"
@@ -339,7 +439,10 @@ fn main() -> Result<()> {
         };
         let mix = job.wav_mix(args.raw || args.pcm_stdout, args.deshimmer)?;
         let shifted = job.controls.vocal_octave != 0;
-        let abc = job.abc.unwrap_or(args.abc) || job.controls.score.is_some() || shifted;
+        let abc = model == Model::Yue2
+            || job.abc.unwrap_or(args.abc)
+            || job.controls.score.is_some()
+            || shifted;
         let score = (abc && (job.controls.score.is_none() || shifted))
             .then(|| job.output.with_extension("abc"));
         let outputs = (!args.pcm_stdout)
@@ -376,6 +479,41 @@ fn main() -> Result<()> {
         ace_cuda_blocking_wait();
     }
 
+    if model == Model::Yue2 {
+        for (job, _, cap, mix, _, _) in queue {
+            let seed = job.seed.unwrap_or(args.seed).resolve();
+            let song = Song {
+                prompt: &job.prompt,
+                lyrics: job.lyrics.as_deref().unwrap_or(""),
+                seconds: cap,
+                seed,
+                language: None,
+                steps: job.steps.or(args.steps).unwrap_or(32).into(),
+            };
+            eprintln!("YuE2 | seed {seed} | limit {cap}s | {} steps", song.steps);
+            let start = Instant::now();
+            let (stats, wav) = render_audio(&job.output, args.pcm_stdout, mix, |out| {
+                ace_flash::yue2::generate(&args.runtime, song, &job.controls, out)
+            })?;
+            if let Some(wav) = wav {
+                persist_wav(wav, &job, Some(&stats.score))?;
+            }
+            let duration = stats.frames as f64 / 48000.;
+            let elapsed = stats.elapsed.as_secs_f64();
+            let stop = if stats.truncated {
+                "budget reached"
+            } else {
+                "eos"
+            };
+            eprintln!(
+                "{duration:.2}s audio | {elapsed:.2}s generation | {:.2}x realtime | {:.2}s including export | {stop}",
+                duration / elapsed,
+                start.elapsed().as_secs_f64()
+            );
+        }
+        return Ok(());
+    }
+
     eprintln!(
         "Memory {:?} | DiT {}/24 layers in RAM",
         args.memory,
@@ -388,7 +526,7 @@ fn main() -> Result<()> {
         let mut engine = Engine::open_with_memory(
             &args.runtime,
             limit,
-            args.depth,
+            args.depth.unwrap_or(2),
             args.memory,
             args.ram_layers,
         )?;
@@ -449,11 +587,7 @@ fn main() -> Result<()> {
             if let Some(take) = take {
                 return engine.replay(take, &job.controls, job.steps.or(args.steps), out);
             }
-            let seed = job.seed.unwrap_or(args.seed).0.unwrap_or_else(|| {
-                let seed = u64::from(rand::random::<u32>());
-                eprintln!("Seed {seed}");
-                seed
-            });
+            let seed = job.seed.unwrap_or(args.seed).resolve();
             let song = Song {
                 prompt: &job.prompt,
                 lyrics: job.lyrics.as_deref().unwrap_or(""),
@@ -472,46 +606,16 @@ fn main() -> Result<()> {
             };
             engine.generate_controlled(song, max_seconds, abc, &job.controls, out)
         };
-        let mut stats = if args.pcm_stdout {
-            let mut out = BufWriter::new(io::stdout().lock());
-            generate(&mut |pcm| {
-                for &s in pcm {
-                    out.write_all(&s.to_le_bytes())?;
-                }
-                out.flush()?;
-                Ok(())
-            })?
-        } else {
-            let mut tmp = tempfile::NamedTempFile::new_in(parent(&job.output))?;
-            let mut wav = WavWriter::new(BufWriter::new(tmp.as_file_mut()), export::RAW)?;
-            let mut stats = generate(&mut |pcm| {
-                for &s in pcm {
-                    wav.write_sample(s)?;
-                }
-                Ok(())
-            })?;
-            wav.finalize()?;
-            if let Some(mix) = mix {
-                tmp = export::master(tmp.path(), &job.output, mix)?;
-            }
+        let (mut stats, wav) = render_audio(&job.output, args.pcm_stdout, mix, generate)?;
+        if let Some(mut tmp) = wav {
             if let Some((src, edit)) = source {
                 src.apply(tmp.as_file_mut(), edit)?;
             }
             if job.save_tokens.is_some() {
                 stats.take.wav_checksum = Some(splice::checksum(tmp.as_file_mut())?);
             }
-            tmp.persist_noclobber(&job.output)
-                .context("could not save WAV")?;
-            if let Some(score) = &stats.score
-                && (job.controls.score.is_none() || job.controls.vocal_octave != 0)
-            {
-                let path = job.output.with_extension("abc");
-                writeln!(fs::File::create_new(&path)?, "{score}")?;
-                eprintln!("{}", path.display());
-            }
-            eprintln!("{}", job.output.display());
-            stats
-        };
+            persist_wav(tmp, &job, stats.score.as_deref())?;
+        }
         if let Some(path) = &job.save_tokens {
             if args.pcm_stdout {
                 stats.take.wav_checksum = None;
@@ -563,6 +667,55 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_selection_and_yue2_score_budget() -> Result<()> {
+        let legacy = read_batch("- {prompt: rock, output: song.wav}")?;
+        assert_eq!(legacy.model.unwrap_or_default(), Model::Ace);
+        let cli = Args::try_parse_from(["ace-flash", "--model", "yue2", "rock"])?;
+        let batch = read_batch(
+            "model: yue2\njobs:\n  - {prompt: rock, output: song.wav, seed: 241225, seconds: 37, max_seconds: 45, score: \"K:C\\nCDEF|\"}",
+        )?;
+        assert_eq!(cli.model, Some(Model::Yue2));
+        assert_eq!(batch.model, cli.model);
+        let job = &batch.jobs[0];
+        let (_, cap) = job.timing(cli.seconds, cli.max_seconds)?;
+        let seed = job.seed.unwrap_or(cli.seed).resolve();
+        assert_eq!((cap, seed), (45, 241225));
+        ace_flash::yue2::validate(&job.controls, cap, seed)?;
+        assert!(ace_flash::yue2::validate(&job.controls, 361, seed).is_err());
+        assert!(ace_flash::yue2::validate(&job.controls, cap, u64::MAX).is_err());
+        let ace = Controls {
+            dit_seed: Some(123),
+            ..Default::default()
+        };
+        assert!(ace_flash::yue2::validate(&ace, cap, seed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_wav_sink_preserves_stereo_and_discards_failed_renders() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("song.wav");
+        let result = render_audio::<()>(&path, false, None, |out| {
+            out(&[0.1, -0.2])?;
+            anyhow::bail!("interrupted")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        let (_, wav) = render_audio(&path, false, None, |out| {
+            out(&[0.2, -0.5])?;
+            out(&[0.3, -0.4])
+        })?;
+        let wav = wav.unwrap();
+        let mut reader = hound::WavReader::open(wav.path())?;
+        assert_eq!(reader.spec(), export::RAW);
+        assert_eq!(
+            reader.samples::<f32>().collect::<hound::Result<Vec<_>>>()?,
+            [0.2, -0.5, 0.3, -0.4]
+        );
+        Ok(())
+    }
 
     #[test]
     fn controls_are_scoped_to_one_job_and_match_cli() -> Result<()> {
