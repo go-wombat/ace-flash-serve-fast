@@ -19,6 +19,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <future>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -34,22 +35,34 @@
 #include <vector>
 
 namespace yue {
-// YuE2 views a short prefix of a head-major KV cache. The pinned CUDA
-// FlashAttention decode path misreads those strided heads on SM120.
-// Materialize just the live window. NAR's dense K/V pass through unchanged.
-static ggml_tensor *attention(ggml_context *ctx, ggml_tensor *q, ggml_tensor *k,
-                              ggml_tensor *v, ggml_tensor *mask, float scale,
-                              float bias, float softcap) {
-    if (!ggml_is_contiguous(k)) k = ggml_cont(ctx, k);
-    if (!ggml_is_contiguous(v)) v = ggml_cont(ctx, v);
-    return ggml_flash_attn_ext(ctx, q, k, v, mask, scale, bias, softcap);
+// AR and NAR tensors alternate in the GGUF. While the LM is decoding,
+// ask Linux to read the next stage into reclaimable file cache. The task
+// owns only offsets and a path. No mapping or GPU allocation stays alive.
+static std::future<void> prefetch_nar(const gguf_context *gguf, const char *path) {
+#ifdef __linux__
+    std::vector<std::pair<size_t, size_t>> spans;
+    for (int64_t i = 0; i < gguf_get_n_tensors(gguf); ++i) {
+        if (strstr(gguf_get_tensor_name(gguf, i), ".nar_"))
+            spans.emplace_back(gguf_get_data_offset(gguf) + gguf_get_tensor_offset(gguf, i),
+                               gguf_get_tensor_size(gguf, i));
+    }
+    return std::async([file = std::string(path), spans = std::move(spans)] {
+        int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return;
+        constexpr size_t chunk = 1 << 20;
+        for (auto [offset, size] : spans)
+            for (size_t i = 0; i < size; i += chunk)
+                (void)posix_fadvise(fd, offset + i, std::min(chunk, size - i), POSIX_FADV_WILLNEED);
+        close(fd);
+    });
+#else
+    return {};
+#endif
 }
 
-#define ggml_flash_attn_ext attention
 #include "model-store.cpp"
 #include "request.cpp"
 #include "pipeline.h"
-#undef ggml_flash_attn_ext
 
 struct Session {
     Yue2Pipeline pipe{};
@@ -105,6 +118,7 @@ extern "C" bool ace_yue_render(const char *model, const char *vae, const char *s
         Session session;
         if (!session.pipe.store || !pipeline_configure(&session.pipe, model, vae, params))
             return fail("cannot configure YuE2 backbone and tokenizer");
+        session.pipe.store->semantic_only = !r.abc.empty();
 
         std::vector<Yue2Song> songs;
         std::string message;

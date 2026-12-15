@@ -1,0 +1,333 @@
+--- a/gguf-weights.h
++++ b/gguf-weights.h
+@@ -208,5 +208,5 @@
+     size_t       nbytes = ggml_nbytes(src);
+
+-    wctx->pending.push_back({ tensor, data, nbytes, 0 });
++    wctx->pending.push_back({ tensor, data, nbytes, 0, true });
+     return tensor;
+ }
+@@ -310,7 +310,7 @@
+     };
+
+-    wctx->pending.push_back({ fused, get_data(q_name), q_bytes, 0 });
+-    wctx->pending.push_back({ fused, get_data(k_name), k_bytes, q_bytes });
+-    wctx->pending.push_back({ fused, get_data(v_name), v_bytes, q_bytes + k_bytes });
++    wctx->pending.push_back({ fused, get_data(q_name), q_bytes, 0, true });
++    wctx->pending.push_back({ fused, get_data(k_name), k_bytes, q_bytes, true });
++    wctx->pending.push_back({ fused, get_data(v_name), v_bytes, q_bytes + k_bytes, true });
+     return fused;
+ }
+@@ -345,6 +345,6 @@
+     };
+
+-    wctx->pending.push_back({ fused, get_data(a_name), a_bytes, 0 });
+-    wctx->pending.push_back({ fused, get_data(b_name), b_bytes, a_bytes });
++    wctx->pending.push_back({ fused, get_data(a_name), a_bytes, 0, true });
++    wctx->pending.push_back({ fused, get_data(b_name), b_bytes, a_bytes, true });
+     return fused;
+ }
+--- a/model-store.cpp
++++ b/model-store.cpp
+@@ -79,4 +79,5 @@
+ struct ModelStore {
+     EvictPolicy policy;
++    bool semantic_only = false;  // fixed for the lifetime of this request's store
+
+     std::unordered_map<ModelKey, GpuEntry, ModelKeyHash, ModelKeyEq> gpu;
+@@ -244,5 +245,5 @@
+     Timer     t;
+     Qwen3LM * m = new Qwen3LM();
+-    if (!qw3lm_load(m, k.path.c_str(), k.adapters)) {
++    if (!qw3lm_load(m, k.path.c_str(), k.adapters, s->semantic_only)) {
+         delete m;
+         return nullptr;
+--- a/qwen3-lm.h
++++ b/qwen3-lm.h
+@@ -9,4 +9,5 @@
+ #include "graph-arena.h"
+ #include "qwen3-enc.h"  // Qwen3Layer, Qwen3Config, layer build helpers
++#include "sampling.h"
+ #include "static-graph.h"
+
+@@ -81,7 +82,9 @@
+ struct Qwen3LM {
+     Qwen3LMConfig cfg;
++    std::future<void> nar_read;
+
+     // Weights (on backend)
+     struct ggml_tensor * embed_tokens;  // [H, V] on GPU
++    int head_row0 = 0;
+     struct ggml_tensor * lm_head;       // [H, V], embed_tokens when tie_embeddings
+     struct ggml_tensor * final_norm;    // [H]
+@@ -323,5 +326,6 @@
+
+ // Load model weights from GGUF, the adapters merged into the AR projections
+-static bool qw3lm_load(Qwen3LM * m, const char * gguf_path, const std::vector<AdapterUse> & adapters) {
++static bool qw3lm_load(Qwen3LM * m, const char * gguf_path, const std::vector<AdapterUse> & adapters,
++                       bool semantic_only) {
+     *m = {};
+
+@@ -350,5 +354,23 @@
+
+     m->embed_tokens = gf_load_tensor(&m->wctx, gf, "model.embed_tokens.weight");
+-    m->lm_head      = c.tie_embeddings ? m->embed_tokens : gf_load_tensor(&m->wctx, gf, "lm_head.weight");
++    if (semantic_only && !c.tie_embeddings && adapters.empty()) {
++        // With a supplied score the output projection only ever reads this
++        // contiguous window. Keep input embeddings and token IDs unchanged.
++        const char * name = "lm_head.weight";
++        auto * src = ggml_get_tensor(gf.meta, name);
++        auto * data = static_cast<const uint8_t *>(gf_get_data(gf, name));
++        int rows;
++        yue2_phase_rows(YUE2_PHASE_SEMANTIC, &m->head_row0, &rows);
++        if (!src || !data || src->ne[0] != c.hidden_size || src->ne[1] < m->head_row0 + rows) {
++            gf_close(&gf);
++            wctx_free(&m->wctx);
++            return false;
++        }
++        m->lm_head = ggml_new_tensor_2d(m->wctx.ctx, src->type, c.hidden_size, rows);
++        ggml_set_name(m->lm_head, name);
++        m->wctx.pending.push_back({ m->lm_head, data + m->head_row0 * src->nb[1], ggml_nbytes(m->lm_head), 0, true });
++    } else {
++        m->lm_head = c.tie_embeddings ? m->embed_tokens : gf_load_tensor(&m->wctx, gf, "lm_head.weight");
++    }
+     m->final_norm   = gf_load_tensor_f32(&m->wctx, gf, "model.norm.weight");
+
+@@ -364,4 +386,5 @@
+     }
+     wctx_alloc(&m->wctx, m->backend);
++    m->nar_read = prefetch_nar(gf.gguf, gguf_path);
+     gf_close(&gf);
+
+@@ -459,4 +482,6 @@
+ // logits it drops are never read
+ static struct ggml_tensor * qw3lm_head_rows(struct ggml_context * ctx, const Qwen3LM * m, int row0, int rows) {
++    row0 -= m->head_row0;
++    GGML_ASSERT(row0 >= 0 && row0 + rows <= m->lm_head->ne[1]);
+     return ggml_view_2d(ctx, m->lm_head, m->cfg.hidden_size, rows, m->lm_head->nb[1],
+                         (size_t) row0 * m->lm_head->nb[1]);
+@@ -744,4 +769,8 @@
+             // Q: [D, Nh, N] -> [D, 1, Nh, N] (n_batch=1, ne3=N for batched flash_attn)
+             struct ggml_tensor * q4 = ggml_reshape_4d(ctx, q, D, 1, Nh, N);
++
++            // SM120 needs a materialization before decode attention in this
++            // GGML revision. Copy the 8 KiB query, not both growing KV windows.
++            if (m->use_flash_attn) q4 = ggml_cont(ctx, q4);
+
+             // Batched KV read: [D, n_kv_pad, Nkv, N] view of 4D cache
+--- a/nar.h
++++ b/nar.h
+@@ -309,5 +309,5 @@
+ // Build the velocity graph of M variations of a T_lat frame block over the
+ // AR prefix of KV set kv_set. The frame inputs hold for a shape (T_lat,
+-// ar_len), the graph itself is rebuilt at every evaluation.
++// ar_len), the graph holds for the entire midpoint solve.
+ static bool nar_build_graph(Yue2NAR * n, const Qw3lmKvCache * kv, int T_lat, int M, int ar_len, int kv_set) {
+     bool                  new_shape = (n->graph_T != T_lat || n->graph_ar != ar_len);
+@@ -322,7 +322,4 @@
+         return false;
+     }
+-    // Rewinding the arena rebuilds every node at the address it already had,
+-    // so the backend graph cache resolves to the same executable at every
+-    // evaluation of the ODE instead of thrashing on fresh allocations.
+     ggml_backend_sched_reset(n->sched);
+     struct ggml_context * ctx = graph_arena_begin(&n->arena);
+@@ -335,7 +332,5 @@
+     ggml_set_name(n->in_time, "nar_time");
+     ggml_set_input(n->in_time);
+-    // Frame embedding and index tensors hold for the whole ODE: they live in
+-    // their own buffer, so the graph allocation of each evaluation leaves them
+-    // in place and they are uploaded once per shape.
++    // The persistent inputs are uploaded once per shape.
+     if (new_shape) {
+         if (n->input_ctx) {
+@@ -414,4 +409,9 @@
+     ggml_build_forward_expand(gf, n->out_v);
+
++    if (!ggml_backend_sched_alloc_graph(n->sched, gf)) {
++        fprintf(stderr, "[NAR] FATAL: graph alloc failed for T_lat=%d\n", T_lat);
++        return false;
++    }
++    n->scratch_x.assign((size_t) n->latent_dim * N * M, 0.0f);
+     n->graph     = gf;
+     n->graph_T   = T_lat;
+@@ -442,33 +442,11 @@
+ }
+
+-// One velocity evaluation of M variations: x_t [M, T_lat, latent_dim] time
+-// major per variation, raw timestep shared. ar_len is the AR prefix length
+-// resident in set kv_set of the cache. Writes v in the layout of x_t.
+-static bool nar_velocity(Yue2NAR *            n,
+-                         const Qw3lmKvCache * kv,
+-                         const float *        x_t,
+-                         int                  T_lat,
+-                         int                  M,
+-                         int                  ar_len,
+-                         int                  kv_set,
+-                         float                raw_t,
+-                         float *              v_out) {
+-    if (!nar_build_graph(n, kv, T_lat, M, ar_len, kv_set)) {
+-        return false;
+-    }
+-
+-    // Every evaluation allocates the graph before uploading and computing:
+-    // the topology is identical so the allocation is stable and the backend
+-    // graph cache stays hot.
+-    ggml_backend_sched_reset(n->sched);
+-    if (!ggml_backend_sched_alloc_graph(n->sched, n->graph)) {
+-        fprintf(stderr, "[NAR] FATAL: graph alloc failed for T_lat=%d\n", T_lat);
+-        return false;
+-    }
+-
++// The prefix and shape stay fixed. Only x and the timestep change.
++static bool nar_velocity(Yue2NAR * n, const float * x_t, float raw_t, float * v_out) {
++    const int T_lat = n->graph_T;
++    const int M = n->graph_M;
+     // LATENT_START and LATENT_END are zero rows around every variation
+     int    N     = T_lat + 2;
+     size_t block = (size_t) n->latent_dim * T_lat;
+-    n->scratch_x.assign((size_t) n->latent_dim * N * M, 0.0f);
+     for (int m = 0; m < M; m++) {
+         memcpy(n->scratch_x.data() + (size_t) n->latent_dim * N * m + n->latent_dim, x_t + block * m,
+@@ -481,5 +459,5 @@
+     ggml_backend_tensor_set(n->in_time, feats, 0, sizeof(feats));
+
+-    ggml_backend_sched_graph_compute(n->sched, n->graph);
++    if (ggml_backend_sched_graph_compute(n->sched, n->graph) != GGML_STATUS_SUCCESS) return false;
+     ggml_backend_tensor_get(n->out_v, v_out, 0, block * M * sizeof(float));
+     return true;
+@@ -532,4 +510,5 @@
+     debug_dump_2d(dbg, "noise", state, T_lat, n->latent_dim);
+     Timer solve_timer;
++    if (!nar_build_graph(n, kv, T_lat, M, ar_len, kv_set)) return false;
+     for (int step = 0; step < steps; step++) {
+         Timer step_timer;
+@@ -539,5 +518,5 @@
+         }
+         float t = 1.0f - (float) step * dt;
+-        if (!nar_velocity(n, kv, state, T_lat, M, ar_len, kv_set, nar_logit_clamped(t), first.data())) {
++        if (!nar_velocity(n, state, nar_logit_clamped(t), first.data())) {
+             return false;
+         }
+@@ -548,6 +527,5 @@
+             mid[i] = state[i] - first[i] * (dt * 0.5f);
+         }
+-        if (!nar_velocity(n, kv, mid.data(), T_lat, M, ar_len, kv_set, nar_logit_clamped(t - dt * 0.5f),
+-                          second.data())) {
++        if (!nar_velocity(n, mid.data(), nar_logit_clamped(t - dt * 0.5f), second.data())) {
+             return false;
+         }
+--- a/vae.h
++++ b/vae.h
+@@ -62,70 +62,38 @@
+
+ // Load helpers
+-// Fuse weight_norm: w = g*v/||v||, write f32 into pre-allocated ggml_tensor
+-// Works for Conv1d [OC,IC,K]: weight_norm normalizes over dim=0 (shape[0]).
+-static void vae_fuse_wn(struct ggml_tensor * dst, const GGUFModel & gf, const std::string & pfx) {
+-    struct ggml_tensor * mv     = ggml_get_tensor(gf.meta, (pfx + ".weight_v").c_str());
+-    const float *        g      = (const float *) gf_get_data(gf, (pfx + ".weight_g").c_str());
+-    const float *        v      = (const float *) gf_get_data(gf, (pfx + ".weight_v").c_str());
+-    // PyTorch dim0 is ggml ne[n_dims-1]
+-    int                  n_dims = ggml_n_dims(mv);
+-    int                  dim0   = (int) mv->ne[n_dims - 1];
+-    int                  fan    = (int) (ggml_nelements(mv) / dim0);
+-    std::vector<float>   w(dim0 * fan);
+-    for (int d = 0; d < dim0; d++) {
+-        float gv  = g[d];
+-        float nsq = 0;
+-        for (int i = 0; i < fan; i++) {
+-            float vv = v[d * fan + i];
+-            nsq += vv * vv;
+-        }
+-        float s = gv / (sqrtf(nsq) + 1e-12f);
+-        for (int i = 0; i < fan; i++) {
+-            float vv       = v[d * fan + i];
+-            w[d * fan + i] = vv * s;
+-        }
+-    }
+-    if (dst->type == GGML_TYPE_F16) {
+-        std::vector<ggml_fp16_t> w16(w.size());
+-        ggml_fp32_to_fp16_row(w.data(), w16.data(), (int) w.size());
+-        ggml_backend_tensor_set(dst, w16.data(), 0, w16.size() * sizeof(ggml_fp16_t));
+-    } else {
+-        ggml_backend_tensor_set(dst, w.data(), 0, w.size() * sizeof(float));
+-    }
+-}
+-
+-// Fuse weight_norm for ConvTranspose1d AND transpose to [IC, K*OC] layout for mul_mat.
+-// GGUF weight_v is [K, OC, IC] (ggml ne[0]=K, ne[1]=OC, ne[2]=IC).
+-// weight_norm dim0=IC, fan=K*OC.  Fused output: w[ic*K_OC + k_oc].
+-// We need dst [IC, K*OC] in GGML (ne[0]=IC): element (ic, k_oc) = data[ic + k_oc*IC].
+-// So we transpose during fuse: data[k_oc * IC + ic] = fused[ic * K_OC + k_oc].
+-static void vae_fuse_wn_ct(struct ggml_tensor * dst, const GGUFModel & gf, const std::string & pfx) {
+-    struct ggml_tensor * mv     = ggml_get_tensor(gf.meta, (pfx + ".weight_v").c_str());
+-    const float *        g      = (const float *) gf_get_data(gf, (pfx + ".weight_g").c_str());
+-    const float *        v      = (const float *) gf_get_data(gf, (pfx + ".weight_v").c_str());
+-    int                  n_dims = ggml_n_dims(mv);
+-    int                  dim0   = (int) mv->ne[n_dims - 1];           // IC
+-    int                  fan    = (int) (ggml_nelements(mv) / dim0);  // K * OC
+-    std::vector<float>   w(dim0 * fan);
+-    for (int d = 0; d < dim0; d++) {                                  // d = ic
+-        float gv  = g[d];
+-        float nsq = 0;
+-        for (int i = 0; i < fan; i++) {
+-            float vv = v[d * fan + i];
+-            nsq += vv * vv;
+-        }
+-        float s = gv / (sqrtf(nsq) + 1e-12f);
+-        for (int i = 0; i < fan; i++) {  // i = k_oc
+-            float vv        = v[d * fan + i];
+-            w[i * dim0 + d] = vv * s;    // transposed: [k_oc * IC + ic]
+-        }
+-    }
+-    if (dst->type == GGML_TYPE_F16) {
+-        std::vector<ggml_fp16_t> w16(w.size());
+-        ggml_fp32_to_fp16_row(w.data(), w16.data(), (int) w.size());
+-        ggml_backend_tensor_set(dst, w16.data(), 0, w16.size() * sizeof(ggml_fp16_t));
+-    } else {
+-        ggml_backend_tensor_set(dst, w.data(), 0, w.size() * sizeof(float));
+-    }
++// Both convolutions use F16 weights. Normalize in the original F32 order,
++// convert a row at a time and transpose only the upsampling kernels.
++static void vae_fuse_wn(ggml_tensor * dst, const GGUFModel & gf, const std::string & pfx, bool transpose = false) {
++    const auto * mv = ggml_get_tensor(gf.meta, (pfx + ".weight_v").c_str());
++    const auto * g = static_cast<const float *>(gf_get_data(gf, (pfx + ".weight_g").c_str()));
++    const auto * v = static_cast<const float *>(gf_get_data(gf, (pfx + ".weight_v").c_str()));
++    const int channels = (int) mv->ne[ggml_n_dims(mv) - 1];
++    const int fan = (int) (ggml_nelements(mv) / channels);
++    GGML_ASSERT(dst->type == GGML_TYPE_F16 && ggml_nelements(mv) == ggml_nelements(dst));
++    std::vector<ggml_fp16_t> weights(ggml_nelements(mv));
++    std::vector<float> row(fan);
++    // Write adjacent channels together rather than striding through the
++    // entire transposed matrix for every input channel.
++    constexpr int tile = 32;
++    std::vector<ggml_fp16_t> block(transpose ? tile * fan : 0);
++    for (int base = 0; base < channels; base += tile) {
++        const int count = std::min(tile, channels - base);
++        for (int d = 0; d < count; ++d) {
++            const float * src = v + (base + d) * fan;
++            float nsq = 0;
++            for (int i = 0; i < fan; ++i) nsq += src[i] * src[i];
++            const float scale = g[base + d] / (sqrtf(nsq) + 1e-12f);
++            for (int i = 0; i < fan; ++i) row[i] = src[i] * scale;
++            auto * out = transpose ? block.data() + d * fan : weights.data() + (base + d) * fan;
++            ggml_fp32_to_fp16_row(row.data(), out, fan);
++        }
++        if (transpose) {
++            for (int i = 0; i < fan; ++i)
++                for (int d = 0; d < count; ++d)
++                    weights[i * channels + base + d] = block[d * fan + i];
++        }
++    }
++    ace_discard_mapped(v, ggml_nbytes(mv));
++    ggml_backend_tensor_set(dst, weights.data(), 0, ggml_nbytes(dst));
+ }
+
+@@ -238,5 +206,5 @@
+         vae_load_snake(b.sa, gf, blk_pfx + ".snake1.alpha");
+         vae_load_snake_inv(b.sb, gf, blk_pfx + ".snake1.beta");
+-        vae_fuse_wn_ct(b.ctw, gf, blk_pfx + ".conv_t1");
++        vae_fuse_wn(b.ctw, gf, blk_pfx + ".conv_t1", true);
+         vae_load_bias(b.ctb, gf, blk_pfx + ".conv_t1.bias");
+         for (int r = 0; r < 3; r++) {
