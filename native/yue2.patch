@@ -331,3 +331,94 @@
 +        vae_fuse_wn(b.ctw, gf, blk_pfx + ".conv_t1", true);
          vae_load_bias(b.ctb, gf, blk_pfx + ".conv_t1.bias");
          for (int r = 0; r < 3; r++) {
+--- a/sampling.h
++++ b/sampling.h
+@@ -78,5 +78,7 @@
+ // nucleus, in descending score order. Temperature zero returns the argmax
+ // alone. logits holds the LM head rows of the phase, indexed from row0.
+-static void yue2_distribution(const float *                logits,
++// The decode loop overwrites its logits on the next step. Apply penalties
++// in that scratch buffer before constructing the smaller candidate set.
++static void yue2_distribution(float *                      logits,
+                               const Yue2Sampling &         s,
+                               const std::vector<int> &     history,
+@@ -87,14 +89,4 @@
+     yue2_phase_range(phase, &lo, &hi, &end);
+     int row0 = end < lo ? end : lo;  // first row of the head window of the phase
+-
+-    // The candidate of id sits at index id - lo until the truncations below
+-    out.clear();
+-    out.reserve((size_t) (hi - lo) + 1);
+-    for (int id = lo; id < hi; id++) {
+-        out.push_back({ id, logits[id - row0] });
+-    }
+-    if (step >= s.min_tokens) {
+-        out.push_back({ end, logits[end - row0] });
+-    }
+
+     // The ids of the penalty window scale by their frequency in it, negatives
+@@ -117,12 +109,36 @@
+             }
+             float   alpha = powf(s.repetition_penalty, (float) freq);
+-            float & score = out[(size_t) (id - lo)].score;
++            float & score = logits[id - row0];
+             score         = score < 0.0f ? score * alpha : score / alpha;
+         }
+     }
+-    if (s.temperature != 0.0f && s.temperature != 1.0f) {
+-        for (size_t i = 0; i < out.size(); i++) {
+-            out[i].score /= s.temperature;
+-        }
++    float * scores = logits + (lo - row0);
++    const int count = hi - lo;
++    const bool adjust = s.temperature != 0.0f && s.temperature != 1.0f;
++    if (adjust) {
++        for (int i = 0; i < count; ++i) scores[i] /= s.temperature;
++    }
++
++    // The k-th score of a prefix bounds the full cutoff from below. Keep the
++    // prefix in order so partial_sort starts with the same heap, and retain
++    // every tie. A later end token can only raise the cutoff.
++    constexpr int prefix = 1024;
++    int keep = count;
++    float cutoff = 0;
++    if (s.temperature != 0.0f && s.top_k > 0 && s.top_k <= prefix && count > prefix) {
++        float tmp[prefix];
++        std::copy_n(scores, prefix, tmp);
++        std::nth_element(tmp, tmp + s.top_k - 1, tmp + prefix, [](float a, float b) { return a > b; });
++        cutoff = tmp[s.top_k - 1];
++        keep = prefix;
++    }
++    out.resize(keep);
++    for (int i = 0; i < keep; ++i) out[i] = { lo + i, scores[i] };
++    for (int i = keep; i < count; ++i) {
++        if (scores[i] >= cutoff) out.push_back({ lo + i, scores[i] });
++    }
++    if (step >= s.min_tokens) {
++        const float stop = logits[end - row0];
++        out.push_back({ end, adjust ? stop / s.temperature : stop });
+     }
+
+--- a/generate.h
++++ b/generate.h
+@@ -140,5 +140,4 @@
+     std::vector<int>           owed(B, -1);
+     std::vector<int>           tokens(N);
+-    std::vector<float>         mixed(guided ? (size_t) rows : 0);
+     std::vector<Yue2Candidate> candidates;
+     int                        step = 0;
+@@ -152,12 +151,10 @@
+             Yue2Generation & g = (*out)[i];
+             if (owed[i] < 0) {
+-                const float * cond   = batched.data() + (size_t) i * rows;
+-                const float * logits = cond;
++                float * logits = batched.data() + (size_t) i * rows;
+                 if (guided) {
+                     const float * uncond = batched.data() + (size_t) (B + i) * rows;
+                     for (int k = 0; k < rows; k++) {
+-                        mixed[k] = uncond[k] + cfg_scale * (cond[k] - uncond[k]);
++                        logits[k] = uncond[k] + cfg_scale * (logits[k] - uncond[k]);
+                     }
+-                    logits = mixed.data();
+                 }
+                 yue2_distribution(logits, s, g.tokens, step, phase, candidates);
