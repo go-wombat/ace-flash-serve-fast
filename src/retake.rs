@@ -166,6 +166,11 @@ impl Engine {
         source_checksum: u64,
     ) -> Result<Duration> {
         ensure!(self.usable, "reopen engine after an interrupted generation");
+        ensure!(
+            matches!(self.renderer, crate::Renderer::Ace(_)),
+            "retake requires the ACE renderer"
+        );
+        let tokenizer = self.tokenizer.as_deref().context("missing ACE tokenizer")?;
         let edit = request.selection(take.frames(), source_checksum)?;
         ensure!(
             take.wav_checksum.is_none_or(|v| v == source_checksum),
@@ -190,7 +195,7 @@ impl Engine {
             context.prefix = replace_line(&context.prefix, "\n\n# Reference\n", r)?;
             lyric = replace_line(&lyric, "<|endoftext|>", r)?;
             ensure!(
-                encode(&self.tokenizer, &lyric)?.len() <= 2048,
+                encode(tokenizer, &lyric)?.len() <= 2048,
                 "updated lyrics exceed the DiT limit"
             );
         }
@@ -205,7 +210,7 @@ impl Engine {
             };
         }
         let span = edit.tokens();
-        let prefix = encode(&self.tokenizer, &context.prefix)?;
+        let prefix = encode(tokenizer, &context.prefix)?;
         let lm = self.lm.as_mut().context("Qwen is not loaded")?;
         self.usable = false;
         let codes = lm.retake(

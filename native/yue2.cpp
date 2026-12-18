@@ -60,6 +60,9 @@ static std::future<void> prefetch_nar(const gguf_context *gguf, const char *path
 #endif
 }
 
+// Replay builds the prefix KV cache without sampling a single logit.
+enum class Head { Full, Semantic, CacheOnly };
+#include "prompt.h"
 #include "model-store.cpp"
 #include "request.cpp"
 #include "pipeline.h"
@@ -87,7 +90,8 @@ struct YueOutput {
 extern "C" void ace_yue_free(yue::Yue2Song *song) { delete song; }
 
 extern "C" bool ace_yue_render(const char *model, const char *vae, const char *style,
-                               const char *lyrics, const char *abc, int64_t seed,
+                               const char *lyrics, const char *abc, const int32_t *codes,
+                               size_t count, int64_t seed,
                                int limit, int steps, YueOutput *out,
                                char *error, size_t capacity) noexcept {
     using namespace yue;
@@ -107,26 +111,34 @@ extern "C" bool ace_yue_render(const char *model, const char *vae, const char *s
         r.lm_seed = r.seed = seed;
         r.duration = static_cast<float>(limit);
         r.steps = steps;
+        if (count) {
+            if (!codes || count > size_t(limit) * YUE2_FRAME_RATE || !r.abc.empty())
+                return fail("invalid ACE replay request");
+            r.cot = "off";
+        }
 
         // Reserve both semantic and acoustic rows and the full planning
         // budget. Byte length bounds the size of the byte-pair prompt.
-        const auto text = yue2_request_text(YUE2_COT_FULL, r.style, r.lyrics);
-        const size_t plan = r.abc.empty() ? r.abc_sampling.max_tokens : r.abc.size();
-        const size_t rows = text.size() + plan + 2 * YUE2_FRAME_RATE * limit + 8;
+        const auto text = yue2_request_text(count ? YUE2_COT_OFF : YUE2_COT_FULL, r.style, r.lyrics);
+        const size_t plan = count ? 0 : (r.abc.empty() ? r.abc_sampling.max_tokens : r.abc.size());
+        const size_t rows = text.size() + plan + 2 * (count ? count : YUE2_FRAME_RATE * limit) + 8;
         Yue2PipelineParams params;
         params.max_seq = static_cast<int>(std::min<size_t>(YUE2_CONTEXT, GGML_PAD(rows, 256)));
         Session session;
         if (!session.pipe.store || !pipeline_configure(&session.pipe, model, vae, params))
             return fail("cannot configure YuE2 backbone and tokenizer");
-        session.pipe.store->semantic_only = !r.abc.empty();
+        session.pipe.store->head = count ? Head::CacheOnly : (r.abc.empty() ? Head::Full : Head::Semantic);
 
         std::vector<Yue2Song> songs;
         std::string message;
-        if (!pipeline_generate(&session.pipe, r, &songs, &message))
+        if (!pipeline_generate(&session.pipe, r, &songs, &message, codes, count))
             return fail(message.empty() ? "YuE2 synthesis failed" : message.c_str());
         if (songs.size() != 1 || songs[0].T_audio <= 0 ||
             songs[0].audio.size() < 2ULL * songs[0].T_audio)
             return fail("YuE2 returned invalid stereo audio");
+        if (count && (songs[0].truncated || songs[0].tokens.size() != count ||
+                      !std::equal(songs[0].tokens.begin(), songs[0].tokens.end(), codes)))
+            return fail("YuE2 changed the ACE token stream");
 
         auto *song = new Yue2Song(std::move(songs.front()));
         *out = {song, song->audio.data(), song->score.c_str(), song->T_audio, song->truncated};

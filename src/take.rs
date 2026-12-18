@@ -23,6 +23,9 @@ pub struct Take {
     pub(crate) lyric: String,
     pub(crate) seed: u64,
     pub(crate) steps: u8,
+    /// Keep the YuE2 solver budget separate so an ACE take can move both ways.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) yue2_steps: Option<u8>,
     pub(crate) sampler: Sampler,
     pub(crate) whole_song: bool,
     pub(crate) stop_reason: StopReason,
@@ -63,7 +66,9 @@ impl Take {
             "invalid music tokens"
         );
         ensure!(
-            (1..=100).contains(&self.steps) && self.mix.is_none_or(|m| m <= 100),
+            (1..=100).contains(&self.steps)
+                && self.yue2_steps.is_none_or(|n| (1..=100).contains(&n))
+                && self.mix.is_none_or(|m| m <= 100),
             "invalid render settings"
         );
         ensure!(
@@ -131,7 +136,7 @@ mod tests {
     fn roundtrip_detects_damage_and_never_overwrites() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("demo.ace");
-        let take = Take {
+        let mut take = Take {
             language: "uk".into(),
             dit_caption: "rock".into(),
             voice: None,
@@ -139,6 +144,7 @@ mod tests {
             lyric: "Сонце\n".into(),
             seed: u64::MAX,
             steps: 16,
+            yue2_steps: None,
             sampler: Sampler::Euler,
             whole_song: true,
             stop_reason: StopReason::EndToken,
@@ -153,6 +159,13 @@ mod tests {
         let copy = Take::load(&path)?;
         assert_eq!(copy.ids, take.ids);
         assert_eq!(copy.seed, take.seed);
+        assert_eq!(copy.yue2_steps, None);
+        let hybrid = dir.path().join("hybrid.ace");
+        take.yue2_steps = Some(32);
+        take.save(&hybrid)?;
+        let copy = Take::load(&hybrid)?;
+        assert_eq!(copy.steps, 16);
+        assert_eq!(copy.yue2_steps, Some(32));
         assert_eq!(copy.lyric, take.lyric);
         assert_eq!(copy.mix, take.mix);
         assert!(copy.whole_song);

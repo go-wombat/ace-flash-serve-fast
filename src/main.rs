@@ -1,4 +1,4 @@
-use ace_flash::{Controls, DSpark, Engine, Memory, Retake, Sampler, Song, StopReason, Take};
+use ace_flash::{Controls, DSpark, Engine, Memory, Retake, Sampler, Song, StopReason, Take, yue2};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use hound::WavWriter;
@@ -23,17 +23,19 @@ unsafe extern "C" {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 enum Model {
     #[default]
     Ace,
     Yue2,
+    /// Compose with ACE and render the same tokens with YuE2
+    AceYue2,
 }
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "Generate 48 kHz stereo music locally with ACE Music V1 Flash or YuE2"
+    about = "Generate 48 kHz stereo music locally with ACE, YuE2 or ACE + YuE2"
 )]
 struct Args {
     /// Select the generation model for the entire invocation (default ace)
@@ -95,7 +97,7 @@ struct Args {
     /// ACE recurrent LM passes per token (default 2)
     #[arg(long,value_parser=clap::value_parser!(u8).range(1..=3))]
     depth: Option<u8>,
-    /// Solver intervals (ACE 15 for AB3 or 16 for Euler, YuE2 32 midpoint steps)
+    /// Solver intervals (ACE 15 for AB3 or 16 for Euler, both YuE2 modes 32)
     #[arg(long, value_parser=clap::value_parser!(u8).range(1..=100))]
     steps: Option<u8>,
     /// Verify speculative music tokens from gguf/dspark.gguf
@@ -328,6 +330,12 @@ fn main() -> Result<()> {
     };
     ensure!(!jobs.is_empty(), "empty batch");
     let model = args.model.unwrap_or_default();
+    if model == Model::AceYue2 {
+        ensure!(
+            args.memory == Memory::Gpu && args.ram_layers.is_none(),
+            "ACE + YuE2 skips the ACE DiT. Omit memory and ram_layers"
+        );
+    }
     if model == Model::Yue2 {
         ensure!(
             args.dspark.is_none()
@@ -437,6 +445,21 @@ fn main() -> Result<()> {
         } else {
             job.timing(args.seconds, args.max_seconds)?
         };
+        if model == Model::AceYue2 {
+            ensure!(
+                job.retake.is_none() && job.source_wav.is_none(),
+                "WAV retakes and splices require --model ace"
+            );
+            if let Some(take) = &take {
+                take.validate_hybrid(&job.controls)?;
+            } else {
+                yue2::validate_hybrid(
+                    &job.controls,
+                    max_seconds,
+                    job.seed.unwrap_or(args.seed).0.unwrap_or(0),
+                )?;
+            }
+        }
         let mix = job.wav_mix(args.raw || args.pcm_stdout, args.deshimmer)?;
         let shifted = job.controls.vocal_octave != 0;
         let abc = model == Model::Yue2
@@ -488,7 +511,11 @@ fn main() -> Result<()> {
                 seconds: cap,
                 seed,
                 language: None,
-                steps: job.steps.or(args.steps).unwrap_or(32).into(),
+                steps: job
+                    .steps
+                    .or(args.steps)
+                    .unwrap_or(yue2::DEFAULT_STEPS)
+                    .into(),
             };
             eprintln!("YuE2 | seed {seed} | limit {cap}s | {} steps", song.steps);
             let start = Instant::now();
@@ -514,27 +541,40 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    eprintln!(
-        "Memory {:?} | DiT {}/24 layers in RAM",
-        args.memory,
-        args.ram_layers.unwrap_or_else(|| args.memory.ram_layers())
-    );
-    let mut engine = if limit == 0 {
+    let hybrid = model == Model::AceYue2;
+    if !hybrid {
+        eprintln!(
+            "Memory {:?} | DiT {}/24 layers in RAM",
+            args.memory,
+            args.ram_layers.unwrap_or_else(|| args.memory.ram_layers())
+        );
+    }
+    let mut engine = if hybrid {
+        let depth = (limit > 0).then_some(args.depth.unwrap_or(2));
+        eprintln!(
+            "ACE + YuE2 | {}",
+            if depth.is_some() {
+                "compose and render"
+            } else {
+                "render saved tokens"
+            }
+        );
+        Engine::open_hybrid(&args.runtime, limit.max(1), depth)?
+    } else if limit == 0 {
         eprintln!("Replay | skipping Qwen and DSpark weights");
         Engine::open_renderer(&args.runtime, args.memory, args.ram_layers)?
     } else {
-        let mut engine = Engine::open_with_memory(
+        Engine::open_with_memory(
             &args.runtime,
             limit,
             args.depth.unwrap_or(2),
             args.memory,
             args.ram_layers,
-        )?;
-        if let Some(mode) = args.dspark {
-            engine.enable_dspark(&args.runtime.join("gguf/dspark.gguf"), mode)?;
-        }
-        engine
+        )?
     };
+    if let Some(mode) = args.dspark.filter(|_| limit > 0) {
+        engine.enable_dspark(&args.runtime.join("gguf/dspark.gguf"), mode)?;
+    }
     eprintln!("Loaded models in {:.2}s", started.elapsed().as_secs_f64());
     for (job, seconds, max_seconds, mix, abc, take) in queue {
         let mut take = match (&job.load_tokens, take) {
@@ -597,7 +637,9 @@ fn main() -> Result<()> {
                 steps: job
                     .steps
                     .or(args.steps)
-                    .unwrap_or(if job.controls.sampler == Some(Sampler::Euler) {
+                    .unwrap_or(if hybrid {
+                        yue2::DEFAULT_STEPS
+                    } else if job.controls.sampler == Some(Sampler::Euler) {
                         16
                     } else {
                         15
@@ -650,15 +692,21 @@ fn main() -> Result<()> {
                 stats.frames as f64 / stats.music.as_secs_f64()
             )
         };
+        let renderer = match stats.yue2 {
+            Some(time) => format!("YuE2 {:.2}s", time.as_secs_f64()),
+            None => format!(
+                "condition {:.2}s | DiT {:.2}s | codec {:.2}s",
+                stats.conditioning.as_secs_f64(),
+                stats.dit.as_secs_f64(),
+                stats.decoder.as_secs_f64()
+            ),
+        };
         eprintln!(
-            "{duration:.2}s audio | {:.2}s generation | {:.2}x realtime | first PCM {:.2}s | music LM {music} | plan {:.2}s | condition {:.2}s | DiT {:.2}s | codec {:.2}s",
+            "{duration:.2}s audio | {:.2}s generation | {:.2}x realtime | first PCM {:.2}s | music LM {music} | plan {:.2}s | {renderer}",
             stats.elapsed.as_secs_f64(),
             duration / stats.elapsed.as_secs_f64(),
             stats.first_pcm.as_secs_f64(),
-            stats.planning.as_secs_f64(),
-            stats.conditioning.as_secs_f64(),
-            stats.dit.as_secs_f64(),
-            stats.decoder.as_secs_f64()
+            stats.planning.as_secs_f64()
         );
     }
     Ok(())
@@ -667,6 +715,33 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hybrid_accepts_ace_planning_and_saved_takes() -> Result<()> {
+        let cli = Args::try_parse_from([
+            "ace-flash",
+            "--model",
+            "ace-yue2",
+            "--load-tokens",
+            "song.ace",
+            "--steps",
+            "24",
+        ])?;
+        let batch = read_batch(
+            "model: ace-yue2\njobs:\n  - {prompt: jazz, language: en, bpm: 122, whole_song: true, output: a.wav, save_tokens: a.ace}\n  - {load_tokens: a.ace, output: b.wav}",
+        )?;
+        assert_eq!(cli.model, Some(Model::AceYue2));
+        assert_eq!(batch.model, cli.model);
+        assert_eq!(cli.steps, Some(24));
+        assert_eq!(batch.jobs[0].save_tokens, batch.jobs[1].load_tokens);
+        let mut controls = batch.jobs[0].controls.clone();
+        yue2::validate_hybrid(&controls, 360, 42)?;
+        assert!(yue2::validate_hybrid(&controls, 361, 42).is_err());
+        assert!(yue2::validate_hybrid(&controls, 30, u64::MAX).is_err());
+        controls.sampler = Some(Sampler::Euler);
+        assert!(yue2::validate_hybrid(&controls, 30, 42).is_err());
+        Ok(())
+    }
 
     #[test]
     fn model_selection_and_yue2_score_budget() -> Result<()> {

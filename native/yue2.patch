@@ -32,14 +32,14 @@
 @@ -79,4 +79,5 @@
  struct ModelStore {
      EvictPolicy policy;
-+    bool semantic_only = false;  // fixed for the lifetime of this request's store
++    Head head = Head::Full;  // fixed for the lifetime of this request's store
 
      std::unordered_map<ModelKey, GpuEntry, ModelKeyHash, ModelKeyEq> gpu;
 @@ -244,5 +245,5 @@
      Timer     t;
      Qwen3LM * m = new Qwen3LM();
 -    if (!qw3lm_load(m, k.path.c_str(), k.adapters)) {
-+    if (!qw3lm_load(m, k.path.c_str(), k.adapters, s->semantic_only)) {
++    if (!qw3lm_load(m, k.path.c_str(), k.adapters, s->head)) {
          delete m;
          return nullptr;
 --- a/qwen3-lm.h
@@ -65,14 +65,16 @@
  // Load model weights from GGUF, the adapters merged into the AR projections
 -static bool qw3lm_load(Qwen3LM * m, const char * gguf_path, const std::vector<AdapterUse> & adapters) {
 +static bool qw3lm_load(Qwen3LM * m, const char * gguf_path, const std::vector<AdapterUse> & adapters,
-+                       bool semantic_only) {
++                       Head head) {
      *m = {};
 
-@@ -350,5 +354,23 @@
+@@ -350,5 +354,25 @@
 
      m->embed_tokens = gf_load_tensor(&m->wctx, gf, "model.embed_tokens.weight");
 -    m->lm_head      = c.tie_embeddings ? m->embed_tokens : gf_load_tensor(&m->wctx, gf, "lm_head.weight");
-+    if (semantic_only && !c.tie_embeddings && adapters.empty()) {
++    if (head == Head::CacheOnly) {
++        m->lm_head = nullptr;
++    } else if (head == Head::Semantic && !c.tie_embeddings && adapters.empty()) {
 +        // With a supplied score the output projection only ever reads this
 +        // contiguous window. Keep input embeddings and token IDs unchanged.
 +        const char * name = "lm_head.weight";
@@ -93,20 +95,58 @@
 +    }
      m->final_norm   = gf_load_tensor_f32(&m->wctx, gf, "model.norm.weight");
 
-@@ -364,4 +386,5 @@
+@@ -364,4 +388,5 @@
      }
      wctx_alloc(&m->wctx, m->backend);
 +    m->nar_read = prefetch_nar(gf.gguf, gguf_path);
      gf_close(&gf);
 
-@@ -459,4 +482,6 @@
+@@ -459,4 +484,6 @@
  // logits it drops are never read
  static struct ggml_tensor * qw3lm_head_rows(struct ggml_context * ctx, const Qwen3LM * m, int row0, int rows) {
 +    row0 -= m->head_row0;
 +    GGML_ASSERT(row0 >= 0 && row0 + rows <= m->lm_head->ne[1]);
      return ggml_view_2d(ctx, m->lm_head, m->cfg.hidden_size, rows, m->lm_head->nb[1],
                          (size_t) row0 * m->lm_head->nb[1]);
-@@ -744,4 +769,8 @@
+@@ -548,17 +575,17 @@
+     }
+
+-    // Final norm
+-    hidden = qwen3_rms_norm(ctx, hidden, m->final_norm, c.rms_norm_eps);
+-
+-    // Extract last token hidden state: [H, n_tokens] -> [H, 1]
+-    if (n_tokens > 1) {
+-        hidden = ggml_view_1d(ctx, hidden, H, (int64_t) (n_tokens - 1) * H * sizeof(float));
+-    }
+-
+-    // LM head window: logits = rows^T @ hidden -> [rows, 1]
+-    struct ggml_tensor * lgt = ggml_mul_mat(ctx, qw3lm_head_rows(ctx, m, row0, rows), ggml_cont(ctx, hidden));
+-    ggml_set_name(lgt, "logits");
+-    ggml_set_output(lgt);
+-    ggml_build_forward_expand(gf, lgt);
++    // Cache writes are already graph roots. On replay nothing consumes
++    // the final layer beyond its K/V projections, including the LM head.
++    struct ggml_tensor * lgt = nullptr;
++    if (m->lm_head) {
++        hidden = qwen3_rms_norm(ctx, hidden, m->final_norm, c.rms_norm_eps);
++        if (n_tokens > 1) {
++            hidden = ggml_view_1d(ctx, hidden, H, (int64_t) (n_tokens - 1) * H * sizeof(float));
++        }
++        lgt = ggml_mul_mat(ctx, qw3lm_head_rows(ctx, m, row0, rows), ggml_cont(ctx, hidden));
++        ggml_set_name(lgt, "logits");
++        ggml_set_output(lgt);
++        ggml_build_forward_expand(gf, lgt);
++    }
+
+     // Schedule + allocate
+@@ -605,5 +632,5 @@
+
+     // Read logits [rows]
+-    ggml_backend_tensor_get(lgt, logits, 0, (size_t) rows * sizeof(float));
++    if (lgt) ggml_backend_tensor_get(lgt, logits, 0, (size_t) rows * sizeof(float));
+
+     // Advance KV position. The arena and the sched allocation persist
+@@ -744,4 +771,8 @@
              // Q: [D, Nh, N] -> [D, 1, Nh, N] (n_batch=1, ne3=N for batched flash_attn)
              struct ggml_tensor * q4 = ggml_reshape_4d(ctx, q, D, 1, Nh, N);
 +
@@ -124,7 +164,14 @@
 +// ar_len), the graph holds for the entire midpoint solve.
  static bool nar_build_graph(Yue2NAR * n, const Qw3lmKvCache * kv, int T_lat, int M, int ar_len, int kv_set) {
      bool                  new_shape = (n->graph_T != T_lat || n->graph_ar != ar_len);
-@@ -322,7 +322,4 @@
+@@ -317,12 +317,8 @@
+     int                   N         = T_lat + 2;
+
+-    if (ar_len < 1 || ar_len + N > kv->cfg.max_seq_len) {
+-        fprintf(stderr, "[NAR] FATAL: prefix %d plus latent block %d exceeds the context %d\n", ar_len, N,
+-                kv->cfg.max_seq_len);
++    if (ar_len < 1 || ar_len > kv->cfg.max_seq_len || ar_len + N > YUE2_CONTEXT) {
++        fprintf(stderr, "[NAR] FATAL: invalid prefix %d or latent block %d\n", ar_len, N);
          return false;
      }
 -    // Rewinding the arena rebuilds every node at the address it already had,
@@ -132,7 +179,7 @@
 -    // evaluation of the ODE instead of thrashing on fresh allocations.
      ggml_backend_sched_reset(n->sched);
      struct ggml_context * ctx = graph_arena_begin(&n->arena);
-@@ -335,7 +332,5 @@
+@@ -335,7 +331,5 @@
      ggml_set_name(n->in_time, "nar_time");
      ggml_set_input(n->in_time);
 -    // Frame embedding and index tensors hold for the whole ODE: they live in
@@ -141,7 +188,27 @@
 +    // The persistent inputs are uploaded once per shape.
      if (new_shape) {
          if (n->input_ctx) {
-@@ -414,4 +409,9 @@
+@@ -348,11 +342,16 @@
+         n->in_pos                  = ggml_new_tensor_1d(n->input_ctx, GGML_TYPE_I32, N);
+         int mask_rows              = (N + YUE2_NAR_MASK_PAD - 1) / YUE2_NAR_MASK_PAD * YUE2_NAR_MASK_PAD;
+-        n->in_mask                 = ggml_new_tensor_2d(n->input_ctx, GGML_TYPE_F16, ar_len + N, mask_rows);
++        // This is dense, non-causal attention. For aligned lengths keep
++        // GGML's mask-dependent grouped-query kernel (FATTN_KQ_STRIDE).
++        n->in_mask = n->use_flash_attn && (ar_len + N) % 256 != 0 ? nullptr :
++            ggml_new_tensor_2d(n->input_ctx, GGML_TYPE_F16, ar_len + N, mask_rows);
+         ggml_set_name(n->in_pos_emb, "nar_pos_emb");
+         ggml_set_input(n->in_pos_emb);
+         ggml_set_name(n->in_pos, "nar_positions");
+         ggml_set_input(n->in_pos);
+-        ggml_set_name(n->in_mask, "nar_mask");
+-        ggml_set_input(n->in_mask);
++        if (n->in_mask) {
++            ggml_set_name(n->in_mask, "nar_mask");
++            ggml_set_input(n->in_mask);
++        }
+
+         n->input_buf = ggml_backend_alloc_ctx_tensors(n->input_ctx, n->backend);
+@@ -414,4 +413,9 @@
      ggml_build_forward_expand(gf, n->out_v);
 
 +    if (!ggml_backend_sched_alloc_graph(n->sched, gf)) {
@@ -151,7 +218,17 @@
 +    n->scratch_x.assign((size_t) n->latent_dim * N * M, 0.0f);
      n->graph     = gf;
      n->graph_T   = T_lat;
-@@ -442,33 +442,11 @@
+@@ -432,6 +436,7 @@
+
+         // Every NAR query sees every key, so the additive mask is uniformly zero
+-        std::vector<uint16_t> zeros((size_t) ggml_nelements(n->in_mask), 0);
+-        ggml_backend_tensor_set(n->in_mask, zeros.data(), 0, zeros.size() * sizeof(uint16_t));
++        if (n->in_mask) {
++            ggml_backend_tensor_memset(n->in_mask, 0, 0, ggml_nbytes(n->in_mask));
++        }
+     }
+     if (new_key) {
+@@ -442,33 +447,11 @@
  }
 
 -// One velocity evaluation of M variations: x_t [M, T_lat, latent_dim] time
@@ -189,27 +266,27 @@
 -    n->scratch_x.assign((size_t) n->latent_dim * N * M, 0.0f);
      for (int m = 0; m < M; m++) {
          memcpy(n->scratch_x.data() + (size_t) n->latent_dim * N * m + n->latent_dim, x_t + block * m,
-@@ -481,5 +459,5 @@
+@@ -481,5 +464,5 @@
      ggml_backend_tensor_set(n->in_time, feats, 0, sizeof(feats));
 
 -    ggml_backend_sched_graph_compute(n->sched, n->graph);
 +    if (ggml_backend_sched_graph_compute(n->sched, n->graph) != GGML_STATUS_SUCCESS) return false;
      ggml_backend_tensor_get(n->out_v, v_out, 0, block * M * sizeof(float));
      return true;
-@@ -532,4 +510,5 @@
+@@ -532,4 +515,5 @@
      debug_dump_2d(dbg, "noise", state, T_lat, n->latent_dim);
      Timer solve_timer;
 +    if (!nar_build_graph(n, kv, T_lat, M, ar_len, kv_set)) return false;
      for (int step = 0; step < steps; step++) {
          Timer step_timer;
-@@ -539,5 +518,5 @@
+@@ -539,5 +523,5 @@
          }
          float t = 1.0f - (float) step * dt;
 -        if (!nar_velocity(n, kv, state, T_lat, M, ar_len, kv_set, nar_logit_clamped(t), first.data())) {
 +        if (!nar_velocity(n, state, nar_logit_clamped(t), first.data())) {
              return false;
          }
-@@ -548,6 +527,5 @@
+@@ -548,6 +532,5 @@
              mid[i] = state[i] - first[i] * (dt * 0.5f);
          }
 -        if (!nar_velocity(n, kv, mid.data(), T_lat, M, ar_len, kv_set, nar_logit_clamped(t - dt * 0.5f),
@@ -422,3 +499,46 @@
 -                    logits = mixed.data();
                  }
                  yue2_distribution(logits, s, g.tokens, step, phase, candidates);
+--- a/pipeline.h
++++ b/pipeline.h
+@@ -422,4 +422,6 @@
+                               std::vector<Yue2Song> * songs,
+                               std::string *           error,
++                              const int32_t *         ids,
++                              size_t                  count,
+                               bool (*cancelled)(void *) = nullptr,
+                               void * cancel_data        = nullptr) {
+@@ -451,5 +453,5 @@
+     // A supplied stream is replayed, a source section is continued; either
+     // is one song, the batch counter has nothing to draw
+-    bool replay    = !r.semantic_tokens.empty();
++    bool replay    = count != 0;
+     bool continued = !r.source_tokens.empty();
+     if (replay && continued) {
+@@ -522,11 +524,8 @@
+     std::vector<Yue2Generation> codes(B);
+     if (replay) {
+-        std::vector<int> values;
+-        if (!pipeline_parse_tokens(r.semantic_tokens, &values)) {
+-            return false;
+-        }
+-        codes[0].tokens.reserve(values.size());
+-        for (size_t i = 0; i < values.size(); i++) {
+-            codes[0].tokens.push_back(values[i] + YUE2_CODEC_OFFSET);
++        codes[0].tokens.reserve(count);
++        for (size_t i = 0; i < count; i++) {
++            if (ids[i] < 0 || ids[i] >= YUE2_CODEC_SIZE) return false;
++            codes[0].tokens.push_back(ids[i] + YUE2_CODEC_OFFSET);
+         }
+         codes[0].truncated = false;
+@@ -613,4 +612,10 @@
+     std::optional<ModelHandle> nar_hold;
+     Yue2NAR *                  nar = nullptr;
++    // Only the AR prefix lives in the cache. NAR allocates the acoustic
++    // rows itself. Keep the logical chunk budget calculated above.
++    if (replay) {
++        const int rows = (int) prefixes[0].size() + std::min(chunk_sizes[0], (int) count) + 1;
++        p->kv.cfg.max_seq_len = GGML_PAD(rows, 256);
++    }
+     if (!qw3lm_kv_sets(&p->kv, 1)) {
+         return false;

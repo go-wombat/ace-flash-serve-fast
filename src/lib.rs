@@ -57,10 +57,15 @@ impl Memory {
 
 pub struct Engine {
     lm: Option<lm::Lm>,
-    tokenizer: Arc<Tokenizer>,
-    audio: Audio,
+    tokenizer: Option<Arc<Tokenizer>>,
+    renderer: Renderer,
     max_seconds: u32,
     usable: bool,
+}
+
+enum Renderer {
+    Ace(Audio),
+    Yue2(yue2::Weights),
 }
 
 pub struct Song<'a> {
@@ -97,6 +102,8 @@ pub struct Stats {
     pub music: Duration,
     pub dit: Duration,
     pub decoder: Duration,
+    /// Full YuE2 acoustic pass, including its VAE, when rendering ACE tokens.
+    pub yue2: Option<Duration>,
 }
 
 struct MusicInput {
@@ -104,6 +111,29 @@ struct MusicInput {
     budget: usize,
     seed: u64,
     sampling: StageSampling,
+}
+
+impl MusicInput {
+    fn sample(
+        self,
+        lm: &mut lm::Lm,
+        ids: &mut Vec<i32>,
+        mut emit: impl FnMut(&[i32], bool, &mut target::Target) -> Result<()>,
+    ) -> Result<StopReason> {
+        ids.reserve(self.budget);
+        let stop = lm.music(
+            &self.prefix,
+            self.budget,
+            self.seed,
+            self.sampling,
+            |token, target| {
+                ids.push(token);
+                emit(ids, ids.len() == self.budget, target)
+            },
+        )?;
+        lm.park();
+        Ok(stop)
+    }
 }
 
 fn encode(tokenizer: &Tokenizer, text: &str) -> Result<Vec<i32>> {
@@ -127,12 +157,36 @@ impl Engine {
         memory: Memory,
         ram_layers: Option<u8>,
     ) -> Result<Self> {
-        Self::open_inner(runtime, max_seconds, Some(loop_depth), memory, ram_layers)
+        Self::open_inner(
+            runtime,
+            max_seconds,
+            Some(loop_depth),
+            memory,
+            ram_layers,
+            None,
+        )
     }
 
     /// Open only the text encoders, DiT and audio decoder for saved takes.
     pub fn open_renderer(runtime: &Path, memory: Memory, ram_layers: Option<u8>) -> Result<Self> {
-        Self::open_inner(runtime, 600, None, memory, ram_layers)
+        Self::open_inner(runtime, 600, None, memory, ram_layers, None)
+    }
+
+    /// Compose with ACE and render with YuE2. Pass no depth for .ace replay
+    /// without any ACE weights or tokenizer.
+    pub fn open_hybrid(runtime: &Path, max_seconds: u32, loop_depth: Option<u8>) -> Result<Self> {
+        ensure!(
+            max_seconds <= yue2::MAX_SECONDS,
+            "ACE + YuE2 supports up to 360 seconds"
+        );
+        Self::open_inner(
+            runtime,
+            max_seconds,
+            loop_depth,
+            Memory::Gpu,
+            None,
+            Some(yue2::Weights::open(runtime)?),
+        )
     }
 
     fn open_inner(
@@ -141,6 +195,7 @@ impl Engine {
         loop_depth: Option<u8>,
         memory: Memory,
         ram_layers: Option<u8>,
+        hybrid: Option<yue2::Weights>,
     ) -> Result<Self> {
         let layers = ram_layers.unwrap_or_else(|| memory.ram_layers());
         let minimal = memory == Memory::Minimal;
@@ -157,17 +212,33 @@ impl Engine {
         let context = (25 * max_seconds as usize + 8192)
             .next_multiple_of(256)
             .min(24576);
-        let tokenizer = Arc::new(
-            Tokenizer::from_file(runtime.join("gguf/tokenizer.json"))
-                .map_err(|e| anyhow::anyhow!("{e}"))?,
-        );
+        let tokenizer = if hybrid.is_some() && loop_depth.is_none() {
+            None
+        } else {
+            Some(Arc::new(
+                Tokenizer::from_file(runtime.join("gguf/tokenizer.json"))
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+            ))
+        };
+        let offload = minimal || (hybrid.is_some() && cfg!(feature = "cuda"));
         let lm = loop_depth
-            .map(|depth| lm::Lm::open(runtime, depth, context, minimal, tokenizer.clone()))
+            .map(|depth| {
+                lm::Lm::open(
+                    runtime,
+                    depth,
+                    context,
+                    offload,
+                    tokenizer.clone().context("missing ACE tokenizer")?,
+                )
+            })
             .transpose()?;
         Ok(Self {
             lm,
             tokenizer,
-            audio: Audio::open(&runtime.join("gguf"), layers, minimal)?,
+            renderer: match hybrid {
+                Some(weights) => Renderer::Yue2(weights),
+                None => Renderer::Ace(Audio::open(&runtime.join("gguf"), layers, minimal)?),
+            },
             max_seconds,
             usable: true,
         })
@@ -233,7 +304,12 @@ impl Engine {
         let steps = song.steps;
         ensure!((1..=100).contains(&steps), "solver steps must be 1..100");
         let sampling = controls.sampling.unwrap_or_default();
+        let hybrid = matches!(self.renderer, Renderer::Yue2(_));
+        if hybrid {
+            yue2::validate_hybrid(controls, max_seconds, song.seed)?;
+        }
         let lm = self.lm.as_mut().context("Qwen is not loaded")?;
+        let tokenizer = self.tokenizer.as_deref().context("missing ACE tokenizer")?;
         let abc = abc || controls.score.is_some() || controls.vocal_octave != 0;
         let start = Instant::now();
         let caption = controls.with_voice(song.prompt);
@@ -241,7 +317,7 @@ impl Engine {
             prompt::check_voice_caption(&caption)?;
         }
         let chat = prompt::chat(&caption, song.lyrics, abc);
-        let chat_ids = encode(&self.tokenizer, &chat)?;
+        let chat_ids = encode(tokenizer, &chat)?;
         let mut plan = None;
         let mut last_error = None;
         for i in 0..5 {
@@ -281,7 +357,7 @@ impl Engine {
             let score = if let Some(given) = &controls.score {
                 given.trim().to_owned()
             } else {
-                let input = encode(&self.tokenizer, &plan.prefix)?;
+                let input = encode(tokenizer, &plan.prefix)?;
                 lm.score(&input, song.seed, budget, sampling.abc)?
             };
             let score = if controls.vocal_octave == 0 {
@@ -298,12 +374,14 @@ impl Engine {
         };
         plan.prefix.push_str("\n\n");
         let source = MusicInput {
-            prefix: encode(&self.tokenizer, &plan.prefix)?,
+            prefix: encode(tokenizer, &plan.prefix)?,
             budget,
             seed: song.seed.wrapping_add(1),
             sampling: sampling.music,
         };
-        lm.park();
+        if !hybrid {
+            lm.park();
+        }
         let take = Take {
             language: plan.language,
             dit_caption: plan.dit_caption,
@@ -311,7 +389,8 @@ impl Engine {
             metas: plan.metas,
             lyric: plan.lyric,
             seed: controls.dit_seed.unwrap_or(song.seed),
-            steps: steps as u8,
+            steps: if hybrid { 15 } else { steps as u8 },
+            yue2_steps: hybrid.then_some(steps as u8),
             sampler: controls.sampler.unwrap_or_default(),
             whole_song: controls.whole_song.unwrap_or(false),
             stop_reason: StopReason::MaxSeconds,
@@ -341,9 +420,16 @@ impl Engine {
     ) -> Result<Stats> {
         ensure!(self.usable, "reopen engine after an interrupted generation");
         controls.validate_replay()?;
+        let hybrid = matches!(self.renderer, Renderer::Yue2(_));
+        if hybrid {
+            take.validate_hybrid(controls)?;
+            take.yue2_steps = Some(steps.or(take.yue2_steps).unwrap_or(yue2::DEFAULT_STEPS));
+        }
         if let Some(steps) = steps {
             ensure!((1..=100).contains(&steps), "solver steps must be 1..100");
-            take.steps = steps;
+            if !hybrid {
+                take.steps = steps;
+            }
         }
         take.seed = controls.dit_seed.unwrap_or(take.seed);
         take.sampler = controls.sampler.unwrap_or(take.sampler);
@@ -366,9 +452,57 @@ impl Engine {
         start: Instant,
         mut output: impl FnMut(&[f32]) -> Result<()>,
     ) -> Result<Stats> {
+        let audio = match &mut self.renderer {
+            Renderer::Ace(audio) => audio,
+            Renderer::Yue2(weights) => {
+                if controls.show_caption {
+                    eprintln!("YuE2 style {}", take.dit_caption);
+                }
+                self.usable = false;
+                let music = if let Some(input) = source {
+                    let clock = Instant::now();
+                    take.stop_reason = input.sample(
+                        self.lm.as_mut().context("Qwen is not loaded")?,
+                        &mut take.ids,
+                        |_, _, _| Ok(()),
+                    )?;
+                    clock.elapsed()
+                } else {
+                    Duration::ZERO
+                };
+                ensure!(
+                    take.frames() >= 2,
+                    "model ended before it generated enough music"
+                );
+                let mut first = None;
+                let rendered = weights.replay(&take, &mut |pcm| {
+                    first.get_or_insert_with(|| start.elapsed());
+                    output(pcm)
+                })?;
+                self.usable = true;
+                return Ok(Stats {
+                    frames: take.frames(),
+                    stop_reason: take.stop_reason,
+                    language: take.language.clone(),
+                    dit_caption: take.dit_caption.clone(),
+                    take,
+                    score: None,
+                    scoring: Duration::ZERO,
+                    elapsed: start.elapsed(),
+                    first_pcm: first.context("no PCM produced")?,
+                    planning: Duration::ZERO,
+                    conditioning: Duration::ZERO,
+                    music,
+                    dit: Duration::ZERO,
+                    decoder: Duration::ZERO,
+                    yue2: Some(rendered.elapsed),
+                });
+            }
+        };
+        let tokenizer = self.tokenizer.as_deref().context("missing ACE tokenizer")?;
         let condition_start = Instant::now();
         let prompt = prompt::dit_prompt(&take.dit_caption, &take.metas);
-        let mut caption = encode(&self.tokenizer, &prompt)?;
+        let mut caption = encode(tokenizer, &prompt)?;
         ensure!(
             caption.len() <= 512 || (take.voice.is_none() && controls.dit_caption.is_none()),
             "explicit DiT prompt needs {} tokens including metadata (limit 512), shorten the caption or voice",
@@ -378,9 +512,9 @@ impl Engine {
         if controls.show_caption {
             eprintln!("DiT caption | {}", take.dit_caption);
         }
-        let mut lyric = encode(&self.tokenizer, &take.lyric)?;
+        let mut lyric = encode(tokenizer, &take.lyric)?;
         lyric.truncate(2048);
-        self.audio.condition(caption, lyric)?;
+        audio.condition(caption, lyric)?;
         let conditioning = condition_start.elapsed();
         let mut timeline = Timeline::default();
         let mut first = None;
@@ -395,7 +529,7 @@ impl Engine {
         };
         let mut render = |ids: &[i32], timeline: &mut Timeline, final_window: bool| -> Result<()> {
             let time = Instant::now();
-            let latents = self.audio.denoise(
+            let latents = audio.denoise(
                 ids,
                 &timeline.reference,
                 take.seed,
@@ -405,7 +539,7 @@ impl Engine {
             )?;
             dit += time.elapsed();
             let time = Instant::now();
-            timeline.decode(&mut self.audio, &latents, final_window, &mut emit)?;
+            timeline.decode(audio, &latents, final_window, &mut emit)?;
             decoder += time.elapsed();
             Ok(())
         };
@@ -428,18 +562,9 @@ impl Engine {
             };
         if let Some(input) = source {
             let lm = self.lm.as_mut().context("Qwen is not loaded")?;
-            take.ids.reserve(input.budget);
-            take.stop_reason = lm.music(
-                &input.prefix,
-                input.budget,
-                input.seed,
-                input.sampling,
-                |token, target| {
-                    take.ids.push(token);
-                    window(&take.ids, take.ids.len() == input.budget, Some(target))
-                },
-            )?;
-            lm.park();
+            take.stop_reason = input.sample(lm, &mut take.ids, |ids, last, target| {
+                window(ids, last, Some(target))
+            })?;
         } else if !take.whole_song {
             for end in (WINDOW..=take.ids.len()).step_by(WINDOW - CONTEXT) {
                 window(
@@ -478,6 +603,7 @@ impl Engine {
             music,
             dit,
             decoder,
+            yue2: None,
         })
     }
 }

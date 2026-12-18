@@ -2,7 +2,13 @@
 
 A Rust and CUDA music engine for [ACE Music V1 Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash) and [YuE2-3B](#yue2) on NVIDIA GPUs.
 
-Full songs from a prompt or your own lyrics. Stream up to 10 minutes with ACE or compose an editable score with YuE2. Both output 48 kHz stereo. One binary, one Docker image. No Python or PyTorch required at runtime.
+Full songs from a prompt or your own lyrics. Three ways to make 48 kHz stereo music. One binary, one Docker image. No Python or PyTorch required at runtime.
+
+| Model | Composer | Sound | Best for |
+| --- | --- | --- | --- |
+| `ace` (default) | ACE | ACE | Streaming and precise retakes up to 10 minutes |
+| `yue2` | YuE2 | YuE2 | Writing and editing ABC scores |
+| [`ace-yue2`](#ace--yue2) | ACE | YuE2 | Trying a new sound on the same song |
 
 **[3.62× real time](#speed) in `fast`. [69% less VRAM](#gpu-memory) in `minimal`.**
 
@@ -82,6 +88,46 @@ jobs:
     output: jazz.wav
 YAML
 ```
+
+## ACE + YuE2
+
+Keep the melody, rhythm and phrasing. Give the same performance a different voice and instrumental sound. ACE composes 25 music tokens per second and sends them straight to YuE2 in memory.
+
+**2:28 of stereo jazz, 32 YuE2 steps** on the RTX PRO 2000.
+
+| Start from | Speed | Peak VRAM |
+| --- | ---: | ---: |
+| Prompt and lyrics | **1.85×** real time | 3,206 MiB |
+| Saved ACE tokens | **3.14×** real time | 2,864 MiB |
+
+Run `scripts/prepare-yue2.sh` once alongside the ACE setup. Start the same container.
+
+```sh
+docker start -ai ace-flash <<'YAML'
+model: ace-yue2
+jobs:
+  - prompt: Christmas swing, sleigh bells, walking electric bass and brushed drums
+    seconds: 150
+    max_seconds: 210
+    seed: 241225
+    save_tokens: swing.ace
+    output: swing.wav
+YAML
+```
+
+Already have a `.ace` file? Skip composition entirely. The replay needs only the two YuE2 weights.
+
+```sh
+docker start -ai ace-flash <<'YAML'
+model: ace-yue2
+jobs:
+  - load_tokens: swing.ace
+    dit_seed: 7
+    output: swing-alt.wav
+YAML
+```
+
+Use `--model ace-yue2` on the CLI. Keep the saved seed by omitting `dit_seed`. Use `dit_caption` to change the sound. Both YuE2 modes support up to 360 seconds and default to 32 solver steps. ACE handles lyrics, language, ABC and DSpark during composition. Use `ace` for waveform splices and retakes.
 
 ## YuE2
 
